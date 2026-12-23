@@ -1,0 +1,22 @@
+name: macOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+# 锁定至 ModaInnovation/.github main 合并提交 SHA，确保工作流与共享脚本版本一致。
+# MODA_MAC_RUNNER 为自托管虚拟机标签，用于 main 和本仓库分支的 PR；删除该变量即切回 GitHub 托管机。fork 的 PR 始终用托管机。
+jobs:
+  ci:
+    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@1caf09ef6aa71dd1cf77951d8cf56c8636389740
+    with:
+      runs_on: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && vars.MODA_MAC_RUNNER || 'xcode-27' }}
+      developer_dir: /Applications/Xcode_27.3.0.app/Contents/Developer
+      build_mode: swiftpm
+      infra_ref: 1caf09ef6aa71dd1cf77951d8cf56c8636389740
