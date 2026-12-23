@@ -143,6 +143,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
 
     func quit(_ app: AppUsage) {
         popover?.performClose(nil)
+        guard let target = Quitter.target(for: app) else { return }
         let alert = NSAlert()
         alert.messageText = tr("退出「\(app.name)」？", "Quit “\(app.name)”?")
         alert.informativeText = app.vmMemory > 0
@@ -154,12 +155,12 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         alert.addButton(withTitle: tr("取消")).keyEquivalent = "\u{1b}"
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        guard Quitter.quit(app) else { return showStillRunning(app) }
+        guard Quitter.quit(target) else { return showStillRunning(app) }
         Task {
             // 正常退出通常几秒内完成；还在的话多半是在等用户确认保存。
-            for _ in 0..<10 {
+            for _ in 0..<20 {
                 try? await Task.sleep(for: .milliseconds(500))
-                if !Quitter.isRunning(app) {
+                if !Quitter.isRunning(target) {
                     ModaHUD.shared.show(symbol: "checkmark.circle", message: tr(Format.chinese("已退出 \(app.name)"), "Quit \(app.name)"), tone: .success)
                     monitor.start()
                     return

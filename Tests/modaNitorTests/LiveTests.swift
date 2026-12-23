@@ -36,20 +36,20 @@ final class LiveTests: XCTestCase {
         try task.run()
         defer { if task.isRunning { task.terminate() } }
         let live = try XCTUnwrap(Sampler.take().processes[task.processIdentifier])
-        func app(started: UInt64) -> AppUsage {
+        func target(started: UInt64) throws -> Quitter.Target {
             let reading = ProcessReading(pid: live.pid, ppid: live.ppid, uid: live.uid, started: started, path: live.path,
                                          responsible: live.pid, cpuNanos: 0, memory: live.memory, estimated: false)
             let raw = RawSample(uptimeNanos: 0, processes: [reading.pid: reading], hostTicks: (0, 0), pressure: .normal, swapUsed: 0)
-            return Usage.group(raw, since: nil).apps[0]
+            return try XCTUnwrap(Quitter.target(for: Usage.group(raw, since: nil).apps[0], running: []))
         }
         // 启动时间对不上说明 pid 已被别的进程占用，不能误杀。
-        XCTAssertTrue(Quitter.quit(app(started: live.started + 1)))
+        XCTAssertTrue(Quitter.quit(try target(started: live.started + 1)))
         usleep(200_000)
         XCTAssertTrue(task.isRunning)
-        XCTAssertTrue(Quitter.quit(app(started: live.started)))
+        XCTAssertTrue(Quitter.quit(try target(started: live.started)))
         task.waitUntilExit()
         XCTAssertEqual(task.terminationStatus, SIGTERM)
-        XCTAssertFalse(Quitter.isRunning(app(started: live.started)))
+        XCTAssertFalse(Quitter.isRunning(try target(started: live.started)))
     }
 
     @MainActor func testPopoverOpensAndCloses() async throws {

@@ -146,20 +146,22 @@ enum Quitter {
         return .process(leader)
     }
 
-    static func quit(_ app: AppUsage) -> Bool {
-        switch target(for: app) {
+    static func quit(_ target: Target) -> Bool {
+        switch target {
         case .applications(let list):
             return list.map { $0.terminate() }.contains(true)
         case .process(let process):
             // 确认期间原进程可能已经结束，pid 被别的进程拿去用。
             guard Sampler.isAlive(process.pid, started: process.started) else { return true }
             return kill(process.pid, SIGTERM) == 0
-        case nil:
-            return false
         }
     }
 
-    static func isRunning(_ app: AppUsage) -> Bool {
-        app.leaders.contains { Sampler.isAlive($0.pid, started: $0.started) }
+    /// 只看被要求退出的程序。应用自带的更新程序可能继续在后台运行，不算没退出。
+    static func isRunning(_ target: Target) -> Bool {
+        switch target {
+        case .applications(let list): list.contains { !$0.isTerminated }
+        case .process(let process): Sampler.isAlive(process.pid, started: process.started)
+        }
     }
 }
