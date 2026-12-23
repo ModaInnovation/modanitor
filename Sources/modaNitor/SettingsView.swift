@@ -100,6 +100,8 @@ struct UsagePage: View {
             }
             // 从诊断结果点进来的应用即使排在后面也要露出来。
             let visible = showAll ? sorted : sorted.enumerated().filter { $0.offset < shortList || $0.element.id == controller.expandedApp }.map(\.element)
+            // 查询运行中的应用较慢，整张表只查一次。
+            let running = NSWorkspace.shared.runningApplications
             HStack {
                 Picker(tr("排序", "Sort by"), selection: $byCPU) {
                     Text(tr("按内存", "Memory")).tag(false)
@@ -113,11 +115,14 @@ struct UsagePage: View {
             }
             ModaSettingsCard {
                 header
-                ForEach(visible) { app in
-                    ModaSettingsDivider()
-                    UsageRow(app: app, byCPU: byCPU,
-                             share: byCPU ? app.cores / max(sorted.first?.cores ?? 1, 0.01) : Double(app.memory) / Double(max(sorted.first?.memory ?? 1, 1)),
-                             controller: controller)
+                // 全部展开有几百行，只创建看得到的部分。
+                LazyVStack(spacing: 0) {
+                    ForEach(visible) { app in
+                        ModaSettingsDivider()
+                        UsageRow(app: app, byCPU: byCPU,
+                                 share: byCPU ? app.cores / max(sorted.first?.cores ?? 1, 0.01) : Double(app.memory) / Double(max(sorted.first?.memory ?? 1, 1)),
+                                 running: running, controller: controller)
+                    }
                 }
                 if sorted.count > shortList {
                     ModaSettingsDivider()
@@ -164,6 +169,7 @@ private struct UsageRow: View {
     let app: AppUsage
     let byCPU: Bool
     let share: Double
+    let running: [NSRunningApplication]
     @ObservedObject var controller: AppController
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
@@ -227,7 +233,7 @@ private struct UsageRow: View {
     @ViewBuilder private var trailing: some View {
         if app.isSystem {
             Text(tr("系统", "System")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
-        } else if Quitter.target(for: app) != nil {
+        } else if Quitter.target(for: app, running: running) != nil {
             Button(tr("退出", "Quit")) { controller.quit(app) }
                 .buttonStyle(ActionStyle(size: .small))
                 .accessibilityLabel(tr(Format.chinese("退出 \(app.name)"), "Quit \(app.name)"))

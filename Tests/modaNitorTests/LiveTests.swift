@@ -52,6 +52,24 @@ final class LiveTests: XCTestCase {
         XCTAssertFalse(Quitter.isRunning(app(started: live.started)))
     }
 
+    @MainActor func testPopoverOpensAndCloses() async throws {
+        _ = NSApplication.shared
+        let monitor = Monitor(defaults: UserDefaults(suiteName: "modaNitorTests.popover")!,
+                              logURL: FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)/log.json"))
+        let controller = AppController(monitor: monitor)
+        let window = NSWindow(contentRect: CGRect(x: 200, y: 500, width: 40, height: 24), styleMask: .borderless, backing: .buffered, defer: false)
+        let button = NSButton(frame: CGRect(x: 0, y: 0, width: 40, height: 24))
+        window.isReleasedWhenClosed = false
+        window.contentView?.addSubview(button)
+        window.orderFrontRegardless()
+        defer { window.close() }
+        controller.togglePopover(button)
+        XCTAssertTrue(monitor.isWatched)
+        controller.togglePopover(button)
+        for _ in 0..<20 where monitor.isWatched { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertFalse(monitor.isWatched)
+    }
+
     /// 截图供人工检查：MODANITOR_RENDER=<目录> swift test --filter testRenderPages
     @MainActor func testRenderPages() async throws {
         guard let directory = ProcessInfo.processInfo.environment["MODANITOR_RENDER"] else { throw XCTSkip("未指定截图目录") }

@@ -81,7 +81,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
 
     // MARK: - 菜单栏面板
 
-    @objc private func togglePopover(_ sender: NSStatusBarButton) {
+    @objc func togglePopover(_ sender: NSView) {
         if let popover, popover.isShown { return popover.performClose(sender) }
         let next = NSPopover()
         next.behavior = .transient
