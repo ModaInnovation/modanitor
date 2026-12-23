@@ -5,11 +5,12 @@ import ModaUpdate
 import SwiftUI
 
 enum Page: String, CaseIterable, Hashable {
-    case usage, sleep, power, slowdowns, general, updates
+    case usage, history, sleep, power, slowdowns, general, updates
 
     var title: String {
         switch self {
         case .usage: tr("占用", "Usage")
+        case .history: tr("历史", "History")
         case .sleep: tr("休眠", "Sleep")
         case .power: tr("供电", "Power")
         case .slowdowns: tr("卡顿记录", "Slowdowns")
@@ -21,6 +22,7 @@ enum Page: String, CaseIterable, Hashable {
     var subtitle: String? {
         switch self {
         case .usage: tr("零散的进程归到真正打开它的应用。点名称查看说明。", "Processes are grouped under the app that opened them. Click a name for details.")
+        case .history: tr("查看每个应用和进程过去的占用，已经退出的也在。", "See past usage for every app and process, including ones that have quit.")
         case .sleep: tr("查看是谁不让 Mac 自动休眠。", "See what is stopping your Mac from sleeping on its own.")
         case .power: tr("查看充电器和电池的情况。", "Check the charger and the battery.")
         case .slowdowns: tr("卡完再打开，也能查到当时谁占得最多。只存在这台 Mac 上。", "See what was using the most during a slowdown, even after it’s over. Stored on this Mac only.")
@@ -31,6 +33,7 @@ enum Page: String, CaseIterable, Hashable {
     var symbol: String {
         switch self {
         case .usage: "chart.bar"
+        case .history: "chart.xyaxis.line"
         case .sleep: "moon"
         case .power: "bolt"
         case .slowdowns: "clock.arrow.circlepath"
@@ -61,6 +64,7 @@ struct SettingsView: View {
         ) {
             switch controller.page {
             case .usage: UsagePage(controller: controller, monitor: monitor)
+            case .history: HistoryPage(controller: controller, monitor: monitor)
             case .sleep: SleepPage(controller: controller, monitor: monitor)
             case .power: PowerPage(monitor: monitor)
             case .slowdowns: SlowdownPage(monitor: monitor)
@@ -78,6 +82,56 @@ struct SettingsView: View {
 }
 
 // MARK: - 占用
+
+struct MetricPicker: View {
+    @Binding var byCPU: Bool
+
+    var body: some View {
+        ModaSegmentedPicker(tr("指标", "Metric"), selection: $byCPU, options: [false, true]) { $0 ? tr("处理器", "CPU") : tr("内存", "Memory") }
+    }
+}
+
+struct ShowAllButton: View {
+    @Binding var showAll: Bool
+    let limit: Int
+    let total: Int
+
+    var body: some View {
+        Button(showAll ? tr("只看前 \(limit) 个", "Show top \(limit)") : tr("显示全部 \(total) 个", "Show all \(total)")) { showAll.toggle() }
+            .buttonStyle(.plain)
+            .foregroundStyle(ModaTheme.accentText)
+            .font(ModaTypography.body)
+            .frame(maxWidth: .infinity, minHeight: 36)
+            .contentShape(Rectangle())
+    }
+}
+
+struct DisclosureChevron: View {
+    let expanded: Bool
+
+    var body: some View {
+        Image(systemName: "chevron.right")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(ModaTheme.quiet)
+            .rotationEffect(.degrees(expanded ? 90 : 0))
+            .frame(width: 10)
+            .accessibilityHidden(true)
+    }
+}
+
+struct AppIcon: View {
+    let id: String
+
+    var body: some View {
+        // 已经删除的应用取不到图标，用通用符号代替。
+        if id.hasSuffix(".app"), FileManager.default.fileExists(atPath: id) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: id)).resizable().frame(width: 18, height: 18)
+        } else {
+            Image(systemName: id.hasSuffix(".app") ? "app.dashed" : Usage.isSystemPath(id) ? "gearshape" : "terminal")
+                .font(.system(size: 12)).foregroundStyle(ModaTheme.quiet).frame(width: 18, height: 18)
+        }
+    }
+}
 
 private enum Column {
     static let memory: CGFloat = 128
@@ -103,13 +157,7 @@ struct UsagePage: View {
             // 查询运行中的应用较慢，整张表只查一次。
             let running = NSWorkspace.shared.runningApplications
             HStack {
-                Picker(tr("排序", "Sort by"), selection: $byCPU) {
-                    Text(tr("按内存", "Memory")).tag(false)
-                    Text(tr("按处理器", "CPU")).tag(true)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
+                MetricPicker(byCPU: $byCPU)
                 Spacer()
                 Text(summary(snapshot)).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
             }
@@ -126,14 +174,7 @@ struct UsagePage: View {
                 }
                 if sorted.count > shortList {
                     ModaSettingsDivider()
-                    Button(showAll ? tr("只看前 \(shortList) 个", "Show top \(shortList)") : tr("显示全部 \(sorted.count) 个", "Show all \(sorted.count)")) {
-                        showAll.toggle()
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(ModaTheme.accentText)
-                    .font(ModaTypography.body)
-                    .frame(maxWidth: .infinity, minHeight: 36)
-                    .contentShape(Rectangle())
+                    ShowAllButton(showAll: $showAll, limit: shortList, total: sorted.count)
                 }
             }
         } else {
@@ -182,12 +223,8 @@ private struct UsageRow: View {
                     withAnimation(ModaMotion.animation(reducedMotion: reducedMotion)) { controller.expandedApp = expanded ? nil : app.id }
                 } label: {
                     HStack(spacing: 7) {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(ModaTheme.quiet)
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
-                            .frame(width: 10)
-                        icon
+                        DisclosureChevron(expanded: expanded)
+                        AppIcon(id: app.id)
                         Text(verbatim: app.name).font(ModaTypography.body.weight(.medium)).lineLimit(1).truncationMode(.middle)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -222,14 +259,6 @@ private struct UsageRow: View {
         .frame(width: width, alignment: .leading)
     }
 
-    @ViewBuilder private var icon: some View {
-        if let bundle = app.bundlePath {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: bundle)).resizable().frame(width: 18, height: 18)
-        } else {
-            Image(systemName: app.isSystem ? "gearshape" : "terminal").font(.system(size: 12)).foregroundStyle(ModaTheme.quiet).frame(width: 18, height: 18)
-        }
-    }
-
     @ViewBuilder private var trailing: some View {
         if app.isSystem {
             Text(tr("系统", "System")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
@@ -252,6 +281,7 @@ private struct UsageRow: View {
                     }
                 }
             }
+            Button(tr("查看历史", "See history")) { controller.openHistory(app) }.buttonStyle(ActionStyle(size: .small)).padding(.top, 2)
         }
         .font(ModaTypography.caption)
         .padding(12)
@@ -357,7 +387,7 @@ struct SlowdownPage: View {
     @ObservedObject var monitor: Monitor
     @ViewState private var confirmClear = false
 
-    private var events: [Slowdown] { (monitor.log.current.map { [$0] } ?? []) + monitor.log.events }
+    private var events: [Slowdown] { monitor.slowdowns }
 
     var body: some View {
         if events.isEmpty {
@@ -373,7 +403,7 @@ struct SlowdownPage: View {
                 ForEach(events) { event in
                     ModaSettingsDivider()
                     row(event.start.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: ModaLocale.shared.locale)),
-                        event == monitor.log.current ? tr("正在发生", "Ongoing") : Format.duration(event.end.timeIntervalSince(event.start)),
+                        event == monitor.log.current ? tr("正在发生", "Ongoing") : Format.shortDuration(event.end.timeIntervalSince(event.start)),
                         event.cause, event.kind.title)
                         .font(ModaTypography.body.monospacedDigit()).frame(minHeight: 38)
                 }

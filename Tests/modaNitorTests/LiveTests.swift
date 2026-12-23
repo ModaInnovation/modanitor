@@ -54,8 +54,10 @@ final class LiveTests: XCTestCase {
 
     @MainActor func testPopoverOpensAndCloses() async throws {
         _ = NSApplication.shared
-        let monitor = Monitor(defaults: UserDefaults(suiteName: "modaNitorTests.popover")!,
-                              logURL: FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)/log.json"))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let monitor = Monitor(defaults: UserDefaults(suiteName: "modaNitorTests.popover")!, logURL: folder.appendingPathComponent("log.json"),
+                              historyURL: folder.appendingPathComponent("history.sqlite"))
         let controller = AppController(monitor: monitor)
         let window = NSWindow(contentRect: CGRect(x: 200, y: 500, width: 40, height: 24), styleMask: .borderless, backing: .buffered, defer: false)
         let button = NSButton(frame: CGRect(x: 0, y: 0, width: 40, height: 24))
@@ -78,8 +80,12 @@ final class LiveTests: XCTestCase {
         let suite = "modaNitorTests.render"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
-        let logURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)/log.json")
-        let monitor = Monitor(defaults: defaults, logURL: logURL)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let logURL = folder.appendingPathComponent("log.json"), historyURL = folder.appendingPathComponent("history.sqlite")
+        try await seed(historyURL)
+        try SlowdownLog(events: [Slowdown(start: Date() - 21_000, end: Date() - 20_400, kind: .memory, cause: "Docker")]).save(to: logURL)
+        let monitor = Monitor(defaults: defaults, logURL: logURL, historyURL: historyURL)
         await monitor.tick()
         try await Task.sleep(for: .seconds(3))
         await monitor.tick()
@@ -92,19 +98,42 @@ final class LiveTests: XCTestCase {
         print(monitor.report as Any)
         let controller = AppController(monitor: monitor)
         controller.expandedApp = snapshot.apps.max { $0.vmMemory < $1.vmMemory }?.id
+        controller.expandedHistory = "/Applications/Docker.app"
         let actions = AppActions(openPage: { _ in }, openTarget: { _ in }, quit: { _ in })
         for (language, dark) in [(ModaLanguage.chinese, false), (.english, true)] {
             ModaLocale.shared.preference = language
             let suffix = dark ? "en-dark" : "zh-light"
             for page in Page.allCases {
                 controller.page = page
-                try render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 640), dark, "\(directory)/\(page.rawValue)-\(suffix).png")
+                try await render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 640), dark, "\(directory)/\(page.rawValue)-\(suffix).png")
             }
-            try render(PopoverView(monitor: monitor, actions: actions), nil, dark, "\(directory)/popover-\(suffix).png")
+            try await render(PopoverView(monitor: monitor, actions: actions), nil, dark, "\(directory)/popover-\(suffix).png")
         }
     }
 
-    @MainActor private func render(_ view: some View, _ size: CGSize?, _ dark: Bool, _ path: String) throws {
+    /// 模拟一天的数据：Docker 一直在涨并在中途退出过，Tart 只跑过一小段。
+    private func seed(_ url: URL) async throws {
+        let store = HistoryStore(url: url), now = Int(Date().timeIntervalSince1970 / 60), giga = Double(1 << 30)
+        for age in stride(from: 1430, through: 1, by: -1) {
+            var rows: [SeriesKey: MinuteUsage] = [:]
+            func add(_ app: String, _ name: String, _ process: String, _ memory: Double, _ cores: Double) {
+                rows[SeriesKey(app: app, name: name, process: process)] = MinuteUsage(memory: memory * giga, peakMemory: memory * giga * 1.1, cores: cores, peakCores: cores * 2)
+            }
+            let wave = sin(Double(age) / 60), docker = "/Applications/Docker.app"
+            if !(600...720).contains(age) {
+                let vm = 3 + wave + ((300...380).contains(age) ? 2.2 : 0)
+                add(docker, "Docker", "", vm + 0.6, 0.5 + wave * 0.3)
+                add(docker, "Docker", "VirtualMachine", vm, 0.4 + wave * 0.3)
+                add(docker, "Docker", "com.docker.backend", 0.35, 0.08)
+                add(docker, "Docker", "Docker Desktop", 0.25, 0.02)
+            }
+            add("/Applications/Google Chrome.app", "Google Chrome", "", 5 + wave * 0.4, 0.2)
+            if (340...360).contains(age) { add("/opt/homebrew/Cellar/tart/2.43.0/libexec/tart.app", "Tart", "", 8.5, 3) }
+            try await store.save(now - age, rows)
+        }
+    }
+
+    @MainActor private func render(_ view: some View, _ size: CGSize?, _ dark: Bool, _ path: String) async throws {
         let host = NSHostingView(rootView: view.appLocale().background(ModaTheme.canvas))
         host.safeAreaRegions = []
         let frame = CGRect(origin: .zero, size: size ?? host.fittingSize)
@@ -113,7 +142,7 @@ final class LiveTests: XCTestCase {
         window.contentView = host
         host.frame = frame
         host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date() + 0.4)
+        try await Task.sleep(for: .milliseconds(700))
         let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
         try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: URL(fileURLWithPath: path))

@@ -182,6 +182,13 @@ enum Format {
         return tr("\(text) 核", text == "1.0" ? "1.0 core" : "\(text) cores")
     }
 
+    /// 表格里用的短格式。中文本来就短，和正文一致。
+    static func shortDuration(_ seconds: TimeInterval) -> String {
+        let full = duration(seconds)
+        return tr(full, full.replacingOccurrences(of: #" hours?"#, with: " h", options: .regularExpression)
+            .replacingOccurrences(of: #" minutes?"#, with: " min", options: .regularExpression))
+    }
+
     static func duration(_ seconds: TimeInterval) -> String {
         let minutes = max(1, Int((seconds / 60).rounded(.down)))
         let (days, hours, rest) = (minutes / 1440, minutes / 60 % 24, minutes % 60)

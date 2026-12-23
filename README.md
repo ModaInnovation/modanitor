@@ -14,6 +14,7 @@ Click the menu bar icon for a one-line verdict, followed by anything worth knowi
 ## Features
 
 - **Usage** groups scattered processes under the app that opened them, so you can tell who started a virtual machine, an agent or a background service.
+- **History** charts memory and CPU for every app and process over the past hour, day or week, including ones that have quit. Slowdowns are marked on the chart.
 - **Sleep** lists the apps keeping your Mac awake and for how long.
 - **Power** shows charger wattage, maximum battery capacity and cycle count. It warns you when the battery drains while plugged in.
 - **Slowdowns** records low memory, a full CPU or overheating that lasts 15 seconds or more, so you can check later what was using the most.

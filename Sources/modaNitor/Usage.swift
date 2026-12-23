@@ -1,5 +1,12 @@
 import Foundation
 
+/// 应用里同名进程的合计。
+struct ProcessUsage: Equatable, Sendable {
+    let name: String
+    let memory: UInt64
+    let cores: Double
+}
+
 /// 归到同一个应用名下的全部进程。
 struct AppUsage: Identifiable, Equatable, Sendable {
     /// 最外层 .app 的路径，没有 .app 时是可执行文件路径。
@@ -14,6 +21,7 @@ struct AppUsage: Identifiable, Equatable, Sendable {
     let cores: Double
     let vmMemory: UInt64
     let largest: ProcessReading
+    let processes: [ProcessUsage]
     let isSystem: Bool
     let estimated: Bool
     /// 启动来源，从最早的上级到占用最多的进程。
@@ -53,6 +61,11 @@ enum Usage {
     static func baseName(_ path: String) -> String {
         let last = path.split(separator: "/").last.map(String.init) ?? path
         return last.hasSuffix(".app") ? String(last.dropLast(4)) : last
+    }
+
+    static func processName(_ path: String) -> String {
+        let name = baseName(path)
+        return name == vmExecutable ? "VirtualMachine" : name
     }
 
     /// 解释器执行的脚本显示脚本名。
@@ -105,6 +118,9 @@ enum Usage {
                 cores: list.reduce(0) { $0 + cores($1) },
                 vmMemory: list.filter { baseName($0.path) == vmExecutable }.reduce(0) { $0 + $1.memory },
                 largest: largest,
+                processes: Dictionary(grouping: list) { processName($0.path) }.map { name, same in
+                    ProcessUsage(name: name, memory: same.reduce(0) { $0 + $1.memory }, cores: same.reduce(0) { $0 + cores($1) })
+                },
                 isSystem: isSystemPath(key),
                 estimated: list.contains(where: \.estimated),
                 chain: chain(from: processes[largest.responsible] ?? largest, to: largest, in: processes, arguments: arguments)
@@ -126,7 +142,7 @@ enum Usage {
             next = processes[process.ppid]
         }
         if largest.pid != leader.pid {
-            names.append(baseName(largest.path) == vmExecutable ? "VirtualMachine" : baseName(largest.path))
+            names.append(processName(largest.path))
         }
         return names.reduce(into: []) { if $0.last != $1 { $0.append($1) } }
     }

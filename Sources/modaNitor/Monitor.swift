@@ -7,18 +7,23 @@ import ModaAppCore
 final class Monitor: ObservableObject {
     nonisolated static let logURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("modaNitor/slowdowns.json")
+    nonisolated static let historyURL = logURL.deletingLastPathComponent().appendingPathComponent("history.sqlite")
     private static let dismissedKey = "dismissedFindings"
 
     @Published private(set) var snapshot: Snapshot?
     @Published private(set) var log: SlowdownLog
     @Published private(set) var maximumCapacity: String?
     @Published private(set) var dismissed: Set<String>
+    /// 最近一次写入历史的分钟，界面据此刷新曲线。
+    @Published private(set) var savedMinute = 0
     var onUpdate: (() -> Void)?
     var onSaveFailure: ((Error) -> Void)?
 
     let performanceCores: Int = Int(Sampler.sysctlValue("hw.perflevel0.physicalcpu") as Int32? ?? 0)
     private let defaults: UserDefaults
     private let logURL: URL
+    private let history: HistoryStore
+    private var accumulator = MinuteAccumulator()
     private var previous: RawSample?
     private var loop: Task<Void, Never>?
     private var sampling = false
@@ -27,7 +32,8 @@ final class Monitor: ObservableObject {
         didSet { if isWatched != oldValue, loop != nil { start() } }
     }
 
-    init(defaults: UserDefaults = .standard, logURL: URL = Monitor.logURL) {
+    init(defaults: UserDefaults, logURL: URL, historyURL: URL) {
+        history = HistoryStore(url: historyURL)
         self.defaults = defaults
         self.logURL = logURL
         dismissed = Set(defaults.stringArray(forKey: Self.dismissedKey) ?? [])
@@ -57,6 +63,14 @@ final class Monitor: ObservableObject {
         loop?.cancel()
         loop = nil
         if log.finish() { saveLog() }
+        // 退出前把不满一分钟的部分也写进去。应用随后就结束，必须等它写完。
+        guard let pending = accumulator.flush() else { return }
+        let done = DispatchSemaphore(value: 0)
+        Task.detached { [history] in
+            try? await history.save(pending.minute, pending.rows)
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 2)
     }
 
     func tick() async {
@@ -70,6 +84,7 @@ final class Monitor: ObservableObject {
         guard before != nil else { return }
         snapshot = next
         feedLog(next)
+        await record(next)
         onUpdate?()
     }
 
@@ -107,6 +122,41 @@ final class Monitor: ObservableObject {
     func clearLog() {
         log.clear()
         saveLog()
+    }
+
+    // MARK: - 历史
+
+    var slowdowns: [Slowdown] { (log.current.map { [$0] } ?? []) + log.events }
+
+    private func record(_ snapshot: Snapshot) async {
+        guard let finished = accumulator.add(snapshot.apps, at: Date()) else { return }
+        do {
+            try await history.save(finished.minute, finished.rows)
+            savedMinute = finished.minute
+        } catch { onSaveFailure?(error) }
+    }
+
+    func historyApps(_ range: HistoryRange) async -> [HistoryApp] {
+        await read { try await $0.apps(since: Date() - range.seconds) }
+    }
+
+    func historyProcesses(app: String, _ range: HistoryRange) async -> [HistoryProcess] {
+        await read { try await $0.processes(app: app, since: Date() - range.seconds) }
+    }
+
+    func historyPoints(app: String, process: String, _ range: HistoryRange) async -> [HistoryPoint] {
+        await read { try await $0.points(app: app, process: process, since: Date() - range.seconds, step: range.step) }
+    }
+
+    func clearHistory() async {
+        do { try await history.clear() } catch { onSaveFailure?(error) }
+    }
+
+    private func read<T>(_ query: (HistoryStore) async throws -> [T]) async -> [T] {
+        do { return try await query(history) } catch {
+            onSaveFailure?(error)
+            return []
+        }
     }
 
     func loadMaximumCapacity() async {

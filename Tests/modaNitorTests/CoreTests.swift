@@ -251,6 +251,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(Format.duration(90_000), "1 天 1 小时")
         ModaLocale.shared.preference = .english
         XCTAssertEqual(Format.duration(3660), "1 hour 1 minute")
+        XCTAssertEqual(Format.shortDuration(85_800), "23 h 50 min")
         XCTAssertEqual(Format.cores(1), "1.0 core")
     }
 }

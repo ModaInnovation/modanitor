@@ -30,6 +30,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     let loginItem = LoginItemController()
     @Published var page: Page = .usage
     @Published var expandedApp: String?
+    @Published var expandedHistory: String?
     private var status: NSStatusItem?
     private var popover: NSPopover?
     private var window: ModaSettingsWindow?
@@ -107,6 +108,11 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     private func updateWatching() { monitor.isWatched = popover != nil || windowOpen }
 
     // MARK: - 主窗口
+
+    func openHistory(_ app: AppUsage) {
+        expandedHistory = app.id
+        page = .history
+    }
 
     func open(_ target: Finding.Target) {
         switch target {
