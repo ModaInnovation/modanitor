@@ -6,7 +6,13 @@
 <p align="center">
   <strong>Diagnostics for your Mac</strong><br>
   Find out why it’s slow, won’t sleep or isn’t getting enough power<br>
-  Apple silicon · macOS 15 or later · <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
+  Apple silicon · macOS 15 or later · Free and open source
+</p>
+
+<p align="center">
+  <a href="https://modainnovation.com/modanitor/download"><strong>Download for Mac</strong></a> ·
+  <a href="https://modainnovation.com/modanitor">Website</a> ·
+  <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
 </p>
 
 Click the menu bar icon for a one-line verdict, followed by anything worth knowing. Act on each item directly, or mark it as intended.
@@ -19,7 +25,13 @@ Click the menu bar icon for a one-line verdict, followed by anything worth knowi
 - **Power** shows charger wattage, maximum battery capacity and cycle count. It warns you when the battery drains while plugged in.
 - **Slowdowns** records low memory, a full CPU or overheating that lasts 15 seconds or more, so you can check later what was using the most.
 
-No administrator password, Accessibility or Screen Recording access needed. All data stays on this Mac.
+No administrator password, Accessibility or Screen Recording access needed. Usage, history and slowdowns stay on this Mac. The app goes online only to check for updates, which you can turn off in **Updates**.
+
+## Installation
+
+1. [Download the latest DMG](https://modainnovation.com/modanitor/download), open it and drag **modaNitor** to **Applications**.
+2. Open modaNitor from **Applications**. The current release is self-signed and has not been notarized by Apple. If macOS blocks the first launch, open **System Settings → Privacy & Security** and choose **Open Anyway**.
+3. modaNitor runs in the menu bar. If the menu bar is full and the icon is hidden, open the app again to show its window.
 
 ## Known limits
 
