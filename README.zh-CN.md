@@ -6,7 +6,13 @@
 <p align="center">
   <strong>Mac 诊断工具</strong><br>
   说清楚 Mac 为什么变慢、为什么不休眠、供电够不够<br>
-  Apple 芯片 · macOS 15 或更高版本 · <a href="README.md" lang="en">English</a>
+  Apple 芯片 · macOS 15 或更高版本 · 免费开源
+</p>
+
+<p align="center">
+  <a href="https://modainnovation.com/modanitor/download"><strong>下载 Mac 版</strong></a> ·
+  <a href="https://modainnovation.com/modanitor/zh">官网</a> ·
+  <a href="README.md" lang="en">English</a>
 </p>
 
 点菜单栏图标，先看到一句结论，再看到值得知道的事。每一条都能直接处理，或者标记为「这是我要的」。
@@ -19,7 +25,13 @@
 - **供电**：查看充电器功率、电池最大容量和循环次数。插着电仍在掉电时会提醒。
 - **卡顿记录**：内存不足、处理器跑满或过热持续 15 秒以上会被记下来，事后也能查到当时谁占得最多。
 
-不需要管理员密码，也不需要辅助功能或录屏权限。所有数据只存在这台 Mac 上。
+不需要管理员密码，也不需要辅助功能或录屏权限。占用、历史和卡顿记录只存在这台 Mac 上。应用只在检查更新时联网，可以在「更新」里关闭。
+
+## 安装
+
+1. [下载最新 DMG](https://modainnovation.com/modanitor/download)，打开后把 **modaNitor** 拖入「应用程序」。
+2. 从「应用程序」启动。当前版本使用项目自签名证书，尚未通过 Apple 公证。如果系统拦截首次启动，请到「系统设置 → 隐私与安全性」选择「仍要打开」。
+3. modaNitor 常驻菜单栏。菜单栏位置不够、图标被收起时，再打开一次应用就会显示主窗口。
 
 ## 已知限制
 
