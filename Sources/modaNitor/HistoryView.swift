@@ -16,7 +16,7 @@ extension HistoryRange {
 struct HistoryPage: View {
     @ObservedObject var controller: AppController
     @ObservedObject var monitor: Monitor
-    @AppStorage("historyRange") private var range = HistoryRange.day
+    @AppStorage("historyRange") private var range = HistoryRange.hour
     @AppStorage("usageSort") private var byCPU = false
     @ViewState private var apps: [HistoryApp]?
     @ViewState private var showAll = false
@@ -222,7 +222,8 @@ struct HistoryChart: View {
             .chartXAxis {
                 AxisMarks(values: .automatic(desiredCount: 5)) { mark in
                     AxisGridLine().foregroundStyle(ModaTheme.separator)
-                    AxisValueLabel { if let date = mark.as(Date.self) { Text(axis(date)).font(.system(size: 10)).foregroundStyle(ModaTheme.quiet) } }
+                    // 太靠右的标签会被切掉一半，不如不显示。
+                    AxisValueLabel { if let date = mark.as(Date.self), date < end - range.seconds * 0.06 { Text(axis(date)).font(.system(size: 10)).foregroundStyle(ModaTheme.quiet) } }
                 }
             }
             .chartYAxis {
