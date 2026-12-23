@@ -5,6 +5,8 @@ on:
     branches: [main]
     tags: ['v*.*.*']
   pull_request:
+    # 只改 README 的 PR 不占用 macOS 跑机；合并到 main 后照常完整测试。
+    paths-ignore: ['README*.md']
   workflow_dispatch:
   release:
     types: [released]
