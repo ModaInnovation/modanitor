@@ -127,10 +127,11 @@ actor HistoryStore {
             for (key, usage) in rows {
                 let id = try seriesID(key)
                 try run("INSERT OR REPLACE INTO sample VALUES (?,?,?,?,?,?)",
-                        [.int(id), .int(Int64(minute)), .real(usage.memory), .real(usage.peakMemory), .real(usage.cores), .real(usage.peakCores)])
+                        [.int(id), .int(Int64(minute)), Self.kilobytes(usage.memory), Self.kilobytes(usage.peakMemory),
+                         Self.millicores(usage.cores), Self.millicores(usage.peakCores)])
             }
             if minute - lastPrune >= 60 {
-                try run("DELETE FROM sample WHERE minute < ?", [.int(Int64(minute - Self.keepMinutes))])
+                try run("DELETE FROM sample WHERE series IN (SELECT id FROM series) AND minute < ?", [.int(Int64(minute - Self.keepMinutes))])
                 try run("DELETE FROM series WHERE id NOT IN (SELECT DISTINCT series FROM sample)")
                 ids = [:]
                 lastPrune = minute
@@ -160,8 +161,8 @@ actor HistoryStore {
             FROM sample JOIN series ON series.id = sample.series
             WHERE series.process = '' AND minute >= ? GROUP BY series.id
             """, [.int(Self.minute(since))]) {
-            HistoryApp(id: Self.text($0, 0), name: Self.text($0, 1), memory: sqlite3_column_double($0, 2), peakMemory: sqlite3_column_double($0, 3),
-                       cores: sqlite3_column_double($0, 4), peakCores: sqlite3_column_double($0, 5), minutes: Int(sqlite3_column_int64($0, 6)))
+            HistoryApp(id: Self.text($0, 0), name: Self.text($0, 1), memory: Self.bytes($0, 2), peakMemory: Self.bytes($0, 3),
+                       cores: Self.cores($0, 4), peakCores: Self.cores($0, 5), minutes: Int(sqlite3_column_int64($0, 6)))
         }
     }
 
@@ -172,8 +173,8 @@ actor HistoryStore {
             FROM sample JOIN series ON series.id = sample.series
             WHERE series.app = ? AND series.process <> '' AND minute >= ? GROUP BY series.id
             """, [.text(app), .int(Self.minute(since))]) {
-            HistoryProcess(id: Self.text($0, 0), memory: sqlite3_column_double($0, 1), peakMemory: sqlite3_column_double($0, 2),
-                           cores: sqlite3_column_double($0, 3), peakCores: sqlite3_column_double($0, 4))
+            HistoryProcess(id: Self.text($0, 0), memory: Self.bytes($0, 1), peakMemory: Self.bytes($0, 2),
+                           cores: Self.cores($0, 3), peakCores: Self.cores($0, 4))
         }
     }
 
@@ -184,8 +185,8 @@ actor HistoryStore {
             FROM sample JOIN series ON series.id = sample.series
             WHERE series.app = ?2 AND series.process = ?3 AND minute >= ?4 GROUP BY bucket ORDER BY bucket
             """, [.int(Int64(step)), .text(app), .text(process), .int(Self.minute(since))]) {
-            HistoryPoint(date: Date(timeIntervalSince1970: Double(sqlite3_column_int64($0, 0)) * 60), memory: sqlite3_column_double($0, 1),
-                         peakMemory: sqlite3_column_double($0, 2), cores: sqlite3_column_double($0, 3), peakCores: sqlite3_column_double($0, 4))
+            HistoryPoint(date: Date(timeIntervalSince1970: Double(sqlite3_column_int64($0, 0)) * 60), memory: Self.bytes($0, 1),
+                         peakMemory: Self.bytes($0, 2), cores: Self.cores($0, 3), peakCores: Self.cores($0, 4))
         }
         return Self.segmented(points, step: step)
     }
@@ -204,7 +205,13 @@ actor HistoryStore {
 
     // MARK: SQLite
 
-    private enum Value { case int(Int64), real(Double), text(String) }
+    // 内存存 KB，处理器存千分之一核。整数比小数省一半以上空间，满 7 天约 40 MB。
+    private static func kilobytes(_ bytes: Double) -> Value { .int(Int64((bytes / 1024).rounded())) }
+    private static func millicores(_ cores: Double) -> Value { .int(Int64((cores * 1000).rounded())) }
+    private static func bytes(_ statement: OpaquePointer, _ column: Int32) -> Double { sqlite3_column_double(statement, column) * 1024 }
+    private static func cores(_ statement: OpaquePointer, _ column: Int32) -> Double { sqlite3_column_double(statement, column) / 1000 }
+
+    private enum Value { case int(Int64), text(String) }
 
     private static func minute(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 / 60) }
 
@@ -235,10 +242,9 @@ actor HistoryStore {
             try run("PRAGMA synchronous = NORMAL")
             try run("CREATE TABLE IF NOT EXISTS series (id INTEGER PRIMARY KEY, app TEXT NOT NULL, process TEXT NOT NULL, name TEXT NOT NULL, UNIQUE (app, process))")
             try run("""
-                CREATE TABLE IF NOT EXISTS sample (series INTEGER NOT NULL, minute INTEGER NOT NULL, memory REAL NOT NULL, peak_memory REAL NOT NULL,
-                cores REAL NOT NULL, peak_cores REAL NOT NULL, PRIMARY KEY (series, minute)) WITHOUT ROWID
+                CREATE TABLE IF NOT EXISTS sample (series INTEGER NOT NULL, minute INTEGER NOT NULL, memory INTEGER NOT NULL, peak_memory INTEGER NOT NULL,
+                cores INTEGER NOT NULL, peak_cores INTEGER NOT NULL, PRIMARY KEY (series, minute)) WITHOUT ROWID
                 """)
-            try run("CREATE INDEX IF NOT EXISTS sample_minute ON sample (minute)")
         } catch {
             sqlite3_close_v2(database)
             database = nil
@@ -276,7 +282,6 @@ actor HistoryStore {
             let position = Int32(index + 1)
             switch value {
             case .int(let number): sqlite3_bind_int64(statement, position, number)
-            case .real(let number): sqlite3_bind_double(statement, position, number)
             case .text(let text): sqlite3_bind_text(statement, position, text, -1, transient)
             }
         }
