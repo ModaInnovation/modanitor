@@ -20,19 +20,19 @@ permissions:
 jobs:
   ci:
     if: github.ref_type != 'tag' && github.event_name != 'release'
-    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@1caf09ef6aa71dd1cf77951d8cf56c8636389740
+    uses: ModaInnovation/.github/.github/workflows/macos-ci.yml@b3622d1c2d1c7621b3013a85330b54617f064e35
     with:
       runs_on: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && vars.MODA_MAC_RUNNER || 'xcode-27' }}
       developer_dir: /Applications/Xcode_27.3.0.app/Contents/Developer
       build_mode: swiftpm
-      infra_ref: 1caf09ef6aa71dd1cf77951d8cf56c8636389740
+      infra_ref: b3622d1c2d1c7621b3013a85330b54617f064e35
 
   release:
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository_id == '1507933797'
     permissions:
       contents: write
       actions: read
-    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@1caf09ef6aa71dd1cf77951d8cf56c8636389740
+    uses: ModaInnovation/.github/.github/workflows/macos-release.yml@b3622d1c2d1c7621b3013a85330b54617f064e35
     with:
       runs_on: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && vars.MODA_MAC_RUNNER || 'xcode-27' }}
       developer_dir: /Applications/Xcode_27.3.0.app/Contents/Developer
@@ -43,7 +43,7 @@ jobs:
       signing_cert_sha256: '94:A2:62:A8:B5:9C:35:DA:10:57:D7:6A:5F:DA:B4:8A:8C:53:15:77:75:72:D6:04:8E:BE:A1:F1:88:AB:1B:F2'
       require_signing_cert_sha256: true
       require_r2_upload: true
-      infra_ref: 1caf09ef6aa71dd1cf77951d8cf56c8636389740
+      infra_ref: b3622d1c2d1c7621b3013a85330b54617f064e35
     secrets: inherit
 
   verify-downloads:
@@ -52,8 +52,8 @@ jobs:
     if: ${{ !cancelled() && (needs.release.result == 'success' || github.event_name == 'release') }}
     permissions:
       contents: read
-    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@1caf09ef6aa71dd1cf77951d8cf56c8636389740
+    uses: ModaInnovation/.github/.github/workflows/macos-verify-distribution.yml@b3622d1c2d1c7621b3013a85330b54617f064e35
     with:
       runs_on: ${{ (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && vars.MODA_MAC_RUNNER || 'xcode-27' }}
       extra_download_urls: 'https://modainnovation.com/modanitor/download'
-      infra_ref: 1caf09ef6aa71dd1cf77951d8cf56c8636389740
+      infra_ref: b3622d1c2d1c7621b3013a85330b54617f064e35

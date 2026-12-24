@@ -15,6 +15,8 @@
   <a href="README.md" lang="en">English</a>
 </p>
 
+modaNitor 是免费开源的 **iStat Menus 平替**，重点是说清原因，而不是列出所有传感器读数。它属于 Moda 系列，一套免费开源的 [Setapp 平替](https://github.com/ModaInnovation)。
+
 点菜单栏图标，先看到一句结论，再看到值得知道的事。每一条都能直接处理，或者标记为「这是我要的」。
 
 ## 功能
@@ -30,7 +32,7 @@
 ## 安装
 
 1. [下载最新 DMG](https://modainnovation.com/modanitor/download)，打开后把 **modaNitor** 拖入「应用程序」。
-2. 从「应用程序」启动。当前版本使用项目自签名证书，尚未通过 Apple 公证。如果系统拦截首次启动，请到「系统设置 → 隐私与安全性」选择「仍要打开」。
+2. 从「应用程序」启动。如果系统拦截首次启动，请到「系统设置 → 隐私与安全性」选择「仍要打开」。
 3. modaNitor 常驻菜单栏。菜单栏位置不够、图标被收起时，再打开一次应用就会显示主窗口。
 
 ## 已知限制
@@ -54,3 +56,5 @@
 ## 许可证
 
 Apache License 2.0
+
+文中提到的其他产品名称是各自所有者的商标，与 Moda Innovation 没有关联。
