@@ -15,6 +15,8 @@
   <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
 </p>
 
+Looking for a free, open-source **iStat Menus alternative**? modaNitor focuses on explaining the cause rather than showing every sensor. It’s part of Moda, a free and open-source [Setapp alternative](https://github.com/ModaInnovation).
+
 Click the menu bar icon for a one-line verdict, followed by anything worth knowing. Act on each item directly, or mark it as intended.
 
 ## Features
@@ -30,7 +32,7 @@ No administrator password, Accessibility or Screen Recording access needed. Usag
 ## Installation
 
 1. [Download the latest DMG](https://modainnovation.com/modanitor/download), open it and drag **modaNitor** to **Applications**.
-2. Open modaNitor from **Applications**. The current release is self-signed and has not been notarized by Apple. If macOS blocks the first launch, open **System Settings → Privacy & Security** and choose **Open Anyway**.
+2. Open modaNitor from **Applications**. If macOS blocks the first launch, open **System Settings → Privacy & Security** and choose **Open Anyway**.
 3. modaNitor runs in the menu bar. If the menu bar is full and the icon is hidden, open the app again to show its window.
 
 ## Known limits
@@ -54,3 +56,5 @@ To export screenshots of every page for review:
 ## License
 
 Apache License 2.0
+
+Other product names are trademarks of their owners. Moda Innovation isn’t affiliated with them.
