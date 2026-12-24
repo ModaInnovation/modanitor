@@ -16,7 +16,13 @@ struct MinuteUsage: Equatable, Sendable {
     var peakCores: Double
 }
 
-struct HistoryPoint: Equatable, Identifiable, Sendable {
+/// 曲线上的一个点。中间断开过就换一段，画图时不连线。
+protocol TimelinePoint {
+    var date: Date { get }
+    var segment: Int { get set }
+}
+
+struct HistoryPoint: TimelinePoint, Equatable, Identifiable, Sendable {
     let date: Date
     let memory: Double
     let peakMemory: Double
@@ -26,6 +32,34 @@ struct HistoryPoint: Equatable, Identifiable, Sendable {
     var segment = 0
 
     var id: Date { date }
+}
+
+struct PowerPoint: TimelinePoint, Equatable, Identifiable, Sendable {
+    let date: Date
+    let percent: Double
+    let pluggedIn: Bool
+    let inputWatts: Double?
+    let loadWatts: Double?
+    var segment = 0
+
+    var id: Date { date }
+
+    /// 连续插着电的时段。每个点代表从它开始的 step 分钟。
+    static func pluggedSpans(_ points: [PowerPoint], step: Int) -> [ClosedRange<Date>] {
+        var spans: [(segment: Int, range: ClosedRange<Date>)] = []
+        var previous: PowerPoint?
+        for point in points {
+            defer { previous = point }
+            guard point.pluggedIn else { continue }
+            let end = point.date + Double(step) * 60
+            if let last = spans.last, previous?.pluggedIn == true, last.segment == point.segment {
+                spans[spans.count - 1].range = last.range.lowerBound...end
+            } else {
+                spans.append((point.segment, point.date...end))
+            }
+        }
+        return spans.map(\.range)
+    }
 }
 
 struct HistoryApp: Equatable, Identifiable, Sendable {
@@ -44,6 +78,37 @@ struct HistoryProcess: Equatable, Identifiable, Sendable {
     let peakMemory: Double
     let cores: Double
     let peakCores: Double
+}
+
+/// 表头排序：点一下倒序，再点正序，第三下恢复默认（平均占用从高到低）。
+struct HistorySort: Equatable {
+    enum Column { case name, average, peak, time }
+
+    let column: Column
+    var ascending = false
+
+    static func next(_ current: HistorySort?, clicking column: Column) -> HistorySort? {
+        guard let current, current.column == column else { return HistorySort(column: column) }
+        return current.ascending ? nil : HistorySort(column: column, ascending: true)
+    }
+
+    static func apply(_ sort: HistorySort?, to apps: [HistoryApp], byCPU: Bool) -> [HistoryApp] {
+        func average(_ app: HistoryApp) -> Double { byCPU ? app.cores : app.memory }
+        func peak(_ app: HistoryApp) -> Double { byCPU ? app.peakCores : app.peakMemory }
+        // 数值相同时按默认顺序排，每分钟刷新时行不会乱跳。
+        func standard(_ a: HistoryApp, _ b: HistoryApp) -> Bool { (average(a), b.id) > (average(b), a.id) }
+        guard let sort else { return apps.sorted(by: standard) }
+        func order<T: Comparable>(_ a: T, _ b: T) -> ComparisonResult { a < b ? .orderedAscending : a > b ? .orderedDescending : .orderedSame }
+        return apps.sorted { a, b in
+            let result = switch sort.column {
+            case .name: a.name.localizedStandardCompare(b.name)
+            case .average: order(average(a), average(b))
+            case .peak: order(peak(a), peak(b))
+            case .time: order(a.minutes, b.minutes)
+            }
+            return result == .orderedSame ? standard(a, b) : result == (sort.ascending ? .orderedAscending : .orderedDescending)
+        }
+    }
 }
 
 enum HistoryRange: String, CaseIterable, Sendable {
@@ -133,6 +198,7 @@ actor HistoryStore {
             if minute - lastPrune >= 60 {
                 try run("DELETE FROM sample WHERE series IN (SELECT id FROM series) AND minute < ?", [.int(Int64(minute - Self.keepMinutes))])
                 try run("DELETE FROM series WHERE id NOT IN (SELECT DISTINCT series FROM sample)")
+                try run("DELETE FROM power WHERE minute < ?", [.int(Int64(minute - Self.keepMinutes))])
                 ids = [:]
                 lastPrune = minute
             }
@@ -144,11 +210,19 @@ actor HistoryStore {
         }
     }
 
+    func savePower(_ minute: Int, _ power: PowerState) throws {
+        guard power.hasBattery, let percent = power.percent else { return }
+        try open()
+        try run("INSERT OR REPLACE INTO power VALUES (?,?,?,?,?)",
+                [.int(Int64(minute)), .int(Int64(percent)), .int(power.pluggedIn ? 1 : 0), Self.milliwatts(power.inputWatts), Self.milliwatts(power.loadWatts)])
+    }
+
     func clear() throws {
         try open()
         ids = [:]
         try run("DELETE FROM sample")
         try run("DELETE FROM series")
+        try run("DELETE FROM power")
         try run("VACUUM")
     }
 
@@ -191,8 +265,20 @@ actor HistoryStore {
         return Self.segmented(points, step: step)
     }
 
-    static func segmented(_ points: [HistoryPoint], step: Int) -> [HistoryPoint] {
-        var result: [HistoryPoint] = []
+    func power(since: Date, step: Int) throws -> [PowerPoint] {
+        try open()
+        let points = try query("""
+            SELECT minute / ?1 * ?1 AS bucket, AVG(percent), MAX(plugged), AVG(input), AVG(load)
+            FROM power WHERE minute >= ?2 GROUP BY bucket ORDER BY bucket
+            """, [.int(Int64(step)), .int(Self.minute(since))]) {
+            PowerPoint(date: Date(timeIntervalSince1970: Double(sqlite3_column_int64($0, 0)) * 60), percent: sqlite3_column_double($0, 1),
+                       pluggedIn: sqlite3_column_int64($0, 2) == 1, inputWatts: Self.watts($0, 3), loadWatts: Self.watts($0, 4))
+        }
+        return Self.segmented(points, step: step)
+    }
+
+    static func segmented<Point: TimelinePoint>(_ points: [Point], step: Int) -> [Point] {
+        var result: [Point] = []
         for var point in points {
             if let last = result.last {
                 // 允许漏一个点，避免偶尔一次读数延迟就断线。
@@ -211,7 +297,12 @@ actor HistoryStore {
     private static func bytes(_ statement: OpaquePointer, _ column: Int32) -> Double { sqlite3_column_double(statement, column) * 1024 }
     private static func cores(_ statement: OpaquePointer, _ column: Int32) -> Double { sqlite3_column_double(statement, column) / 1000 }
 
-    private enum Value { case int(Int64), text(String) }
+    private static func milliwatts(_ watts: Double?) -> Value { watts.map { .int(Int64(($0 * 1000).rounded())) } ?? .null }
+    private static func watts(_ statement: OpaquePointer, _ column: Int32) -> Double? {
+        sqlite3_column_type(statement, column) == SQLITE_NULL ? nil : sqlite3_column_double(statement, column) / 1000
+    }
+
+    private enum Value { case int(Int64), text(String), null }
 
     private static func minute(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 / 60) }
 
@@ -245,6 +336,8 @@ actor HistoryStore {
                 CREATE TABLE IF NOT EXISTS sample (series INTEGER NOT NULL, minute INTEGER NOT NULL, memory INTEGER NOT NULL, peak_memory INTEGER NOT NULL,
                 cores INTEGER NOT NULL, peak_cores INTEGER NOT NULL, PRIMARY KEY (series, minute)) WITHOUT ROWID
                 """)
+            // 功率存毫瓦，读不到时留空。
+            try run("CREATE TABLE IF NOT EXISTS power (minute INTEGER PRIMARY KEY, percent INTEGER NOT NULL, plugged INTEGER NOT NULL, input INTEGER, load INTEGER)")
         } catch {
             sqlite3_close_v2(database)
             database = nil
@@ -283,6 +376,7 @@ actor HistoryStore {
             switch value {
             case .int(let number): sqlite3_bind_int64(statement, position, number)
             case .text(let text): sqlite3_bind_text(statement, position, text, -1, transient)
+            case .null: sqlite3_bind_null(statement, position)
             }
         }
         var rows: [T] = []

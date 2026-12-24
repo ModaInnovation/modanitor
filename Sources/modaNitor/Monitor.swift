@@ -24,6 +24,7 @@ final class Monitor: ObservableObject {
     private let logURL: URL
     private let history: HistoryStore
     private var accumulator = MinuteAccumulator()
+    private var powerMinute = 0
     private var previous: RawSample?
     private var loop: Task<Void, Never>?
     private var sampling = false
@@ -129,8 +130,15 @@ final class Monitor: ObservableObject {
     var slowdowns: [Slowdown] { (log.current.map { [$0] } ?? []) + log.events }
 
     private func record(_ snapshot: Snapshot) async {
-        guard let finished = accumulator.add(snapshot.apps, at: Date()) else { return }
+        let now = Date(), minute = Int(now.timeIntervalSince1970 / 60)
+        let finished = accumulator.add(snapshot.apps, at: now)
         do {
+            // 系统的功耗读数本身就更新得慢，每分钟记一次就够。
+            if minute != powerMinute {
+                powerMinute = minute
+                try await history.savePower(minute, snapshot.power)
+            }
+            guard let finished else { return }
             try await history.save(finished.minute, finished.rows)
             savedMinute = finished.minute
         } catch { onSaveFailure?(error) }
@@ -145,7 +153,14 @@ final class Monitor: ObservableObject {
     }
 
     func historyPoints(app: String, process: String, _ range: HistoryRange) async -> [HistoryPoint] {
-        await read { try await $0.points(app: app, process: process, since: Date() - range.seconds, step: range.step) }
+        let since = Date() - range.seconds
+        // 第一段可能从范围之前开始，画出来会超出左边界。
+        return await read { try await $0.points(app: app, process: process, since: since, step: range.step).filter { $0.date >= since } }
+    }
+
+    func powerPoints(_ range: HistoryRange) async -> [PowerPoint] {
+        let since = Date() - range.seconds
+        return await read { try await $0.power(since: since, step: range.step).filter { $0.date >= since } }
     }
 
     func clearHistory() async {

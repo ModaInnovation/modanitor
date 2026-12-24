@@ -21,6 +21,10 @@ struct PowerState: Equatable, Sendable {
     var cycles: Int?
     /// 毫安，负数表示电池在放电。
     var batteryMilliamps: Int?
+    /// 充电器实际送进来的功率。读不到时为 nil，没插电时为 0。
+    var inputWatts: Double?
+    /// 整台 Mac 正在用的功率。
+    var loadWatts: Double?
 }
 
 enum Power {
@@ -61,6 +65,7 @@ enum Power {
                 state.cycles = battery["CycleCount"] as? Int
                 // 放电时是负数，部分机型以无符号数返回，按位还原。
                 state.batteryMilliamps = (battery["InstantAmperage"] as? NSNumber).map { Int($0.int64Value) }
+                (state.inputWatts, state.loadWatts) = watts(battery, pluggedIn: state.pluggedIn)
             }
         }
         if let adapter = IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() as? [String: Any] {
@@ -69,6 +74,17 @@ enum Power {
             state.adapterAmps = (adapter["Current"] as? Double).map { $0 / 1000 }
         }
         return state
+    }
+
+    /// 插电时用系统的功耗读数。用电池时充电器读数可能还停在拔掉之前，改用电池放电的电压乘电流。
+    static func watts(_ battery: [String: Any], pluggedIn: Bool) -> (input: Double?, load: Double?) {
+        func number(_ value: Any?) -> Double? { (value as? NSNumber).map { Double($0.int64Value) } }
+        guard pluggedIn else {
+            guard let volts = number(battery["Voltage"]), let amps = number(battery["Amperage"]) else { return (0, nil) }
+            return (0, max(0, -volts * amps / 1_000_000))
+        }
+        let telemetry = battery["PowerTelemetryData"] as? [String: Any]
+        return (number(telemetry?["SystemPowerIn"]).map { $0 / 1000 }, number(telemetry?["SystemLoad"]).map { $0 / 1000 })
     }
 
     /// 与「系统设置」一致的电池最大容量。自己用设计容量换算会和系统显示的不同，所以直接读系统报告。

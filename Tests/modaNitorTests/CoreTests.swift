@@ -160,6 +160,18 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(Diagnosis.report(snapshot(power: power), slow: nil, performanceCores: 10).findings.isEmpty)
     }
 
+    func testWattsOnChargerAndOnBattery() {
+        let telemetry: [String: Any] = ["SystemPowerIn": 45524, "SystemLoad": 43794]
+        let charging = Power.watts(["Voltage": 13011, "Amperage": 133, "PowerTelemetryData": telemetry], pluggedIn: true)
+        XCTAssertEqual(charging.input, 45.524)
+        XCTAssertEqual(charging.load, 43.794)
+        // 放电电流以无符号数返回。拔掉后不能再用停在旧值的充电器读数。
+        let battery = Power.watts(["Voltage": 12000, "Amperage": NSNumber(value: UInt64(bitPattern: -1500)), "PowerTelemetryData": telemetry], pluggedIn: false)
+        XCTAssertEqual(battery.input, 0)
+        XCTAssertEqual(battery.load, 18)
+        XCTAssertNil(Power.watts([:], pluggedIn: true).load)
+    }
+
     func testVirtualMachineFindingAndSlowPriority() {
         XCTAssertEqual(Diagnosis.report(snapshot([app("/opt/tart", memory: 9 * gigabyte, vmMemory: 8 * gigabyte)]), slow: nil).findings.count, 1)
         XCTAssertEqual(Diagnosis.slowKind(snapshot(busy: 0.95, pressure: .warning)), .memory)
