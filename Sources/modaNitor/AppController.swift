@@ -55,12 +55,14 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         item.button?.target = self
         item.button?.action = #selector(togglePopover(_:))
         status = item
+        buildMainMenu()
 
         monitor.onUpdate = { [weak self] in self?.refresh() }
         monitor.onSaveFailure = { DiagnosticCenter.shared.recordError($0, category: "log", event: "save_failed") }
         monitor.start()
         refresh()
         NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: ModaLocale.changedNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(buildMainMenu), name: ModaLocale.changedNotification, object: nil)
     }
 
     func applicationWillTerminate(_ notification: Notification) { monitor.stop() }
@@ -143,6 +145,55 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         windowOpen = true
         updateWatching()
         window?.present()
+    }
+
+    // MARK: - 应用菜单
+
+    /// 主窗口打开时显示在屏幕左上角；没有它，系统连应用名都不显示。
+    @objc func buildMainMenu() {
+        let main = NSMenu()
+        func add(_ title: String) -> NSMenu {
+            let menu = NSMenu(title: title)
+            main.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
+            return menu
+        }
+
+        let app = add("modaNitor")
+        app.addItem(withTitle: tr("关于 modaNitor", "About modaNitor"), action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(withTitle: tr("检查更新…", "Check for Updates…"), action: #selector(checkUpdates), keyEquivalent: "").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: tr("设置…", "Settings…"), action: #selector(showSettings), keyEquivalent: ",").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: tr("隐藏 modaNitor", "Hide modaNitor"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: tr("退出 modaNitor", "Quit modaNitor"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
+        let edit = add(tr("编辑", "Edit"))
+        edit.addItem(withTitle: tr("剪切", "Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: tr("复制", "Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: tr("粘贴", "Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: tr("全选", "Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+
+        let window = add(tr("窗口", "Window"))
+        window.addItem(withTitle: tr("最小化", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        window.addItem(withTitle: tr("关闭", "Close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        window.addItem(.separator())
+        for (index, page) in Page.allCases.enumerated() {
+            let item = window.addItem(withTitle: page.title, action: #selector(selectPage(_:)), keyEquivalent: String(index + 1))
+            item.target = self
+            item.representedObject = page
+        }
+        NSApp.mainMenu = main
+    }
+
+    @objc private func selectPage(_ sender: NSMenuItem) {
+        if let page = sender.representedObject as? Page { open(page) }
+    }
+
+    @objc private func showSettings() { open(.general) }
+
+    @objc private func checkUpdates() {
+        open(.updates)
+        UpdateCenter.shared.check()
     }
 
     // MARK: - 退出其他应用

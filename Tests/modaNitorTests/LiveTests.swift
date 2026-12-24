@@ -52,6 +52,26 @@ final class LiveTests: XCTestCase {
         XCTAssertFalse(Quitter.isRunning(try target(started: live.started)))
     }
 
+    @MainActor func testMainMenuShowsAppAndOpensPages() throws {
+        _ = NSApplication.shared
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let controller = AppController(monitor: Monitor(defaults: UserDefaults(suiteName: "modaNitorTests.menu")!,
+                                                        logURL: folder.appendingPathComponent("log.json"),
+                                                        historyURL: folder.appendingPathComponent("history.sqlite")))
+        controller.buildMainMenu()
+        defer { NSApp.mainMenu = nil }
+        let menus = try XCTUnwrap(NSApp.mainMenu).items.compactMap(\.submenu)
+        XCTAssertEqual(menus.count, 3)
+        XCTAssertEqual(menus[0].title, "modaNitor")
+        XCTAssertTrue(menus[0].items.contains { $0.action == #selector(NSApplication.terminate(_:)) && $0.keyEquivalent == "q" })
+        XCTAssertEqual(menus[2].items.compactMap { $0.representedObject as? Page }, Page.allCases)
+        let power = try XCTUnwrap(menus[2].items.firstIndex { $0.representedObject as? Page == .power })
+        menus[2].performActionForItem(at: power)
+        XCTAssertEqual(controller.page, .power)
+        NSApp.windows.filter { $0 is ModaSettingsWindow }.forEach { $0.close() }
+    }
+
     @MainActor func testPopoverOpensAndCloses() async throws {
         _ = NSApplication.shared
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
