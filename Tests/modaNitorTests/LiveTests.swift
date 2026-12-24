@@ -111,7 +111,7 @@ final class LiveTests: XCTestCase {
         }
     }
 
-    /// 模拟一天的数据：Docker 一直在涨并在中途退出过，Tart 只跑过一小段。
+    /// 模拟一天的数据：Docker 一直在涨并在中途退出过，Tart 只跑过一小段。中间拔过一次电，睡眠过一次，还有一段充电器不够用。
     private func seed(_ url: URL) async throws {
         let store = HistoryStore(url: url), now = Int(Date().timeIntervalSince1970 / 60), giga = Double(1 << 30)
         for age in stride(from: 1430, through: 1, by: -1) {
@@ -130,6 +130,12 @@ final class LiveTests: XCTestCase {
             add("/Applications/Google Chrome.app", "Google Chrome", "", 5 + wave * 0.4, 0.2)
             if (340...360).contains(age) { add("/opt/homebrew/Cellar/tart/2.43.0/libexec/tart.app", "Tart", "", 8.5, 3) }
             try await store.save(now - age, rows)
+            if (700...900).contains(age) { continue }
+            let unplugged = (380...600).contains(age), short = (80...200).contains(age)
+            let percent = unplugged ? 100 - (600 - age) / 4 : age < 380 ? min(100, 45 + (380 - age) / 3 - (short ? (200 - age) / 5 : age < 80 ? 24 : 0)) : 100
+            let load = short ? 58 + wave * 4 : 24 + wave * 8
+            try await store.savePower(now - age, PowerState(hasBattery: true, pluggedIn: !unplugged, percent: percent,
+                                                            inputWatts: unplugged ? 0 : short ? 48 : percent < 100 ? 48 : load + 1, loadWatts: load))
         }
     }
 

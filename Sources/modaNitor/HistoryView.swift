@@ -11,6 +11,58 @@ extension HistoryRange {
         case .week: tr("7 天", "7 days")
         }
     }
+
+    func time(_ date: Date) -> String {
+        date.formatted(Date.FormatStyle(date: self == .week ? .abbreviated : .omitted, time: .shortened, locale: ModaLocale.shared.locale))
+    }
+
+    fileprivate func axis(_ date: Date) -> String {
+        let style = Date.FormatStyle(locale: ModaLocale.shared.locale)
+        return self == .week ? date.formatted(style.month(.defaultDigits).day()) : date.formatted(style.hour().minute())
+    }
+}
+
+extension View {
+    /// 所有历史曲线共用的坐标轴和悬停读数。
+    func historyAxes(_ range: HistoryRange, end: Date, unit: @escaping (Double) -> String, onHover: @escaping (Date?) -> Void) -> some View {
+        chartXScale(domain: end - range.seconds...end)
+            .chartXAxis {
+                AxisMarks(values: .automatic(desiredCount: 5)) { mark in
+                    AxisGridLine().foregroundStyle(ModaTheme.separator)
+                    // 太靠右的标签会被切掉一半，不如不显示。
+                    AxisValueLabel { if let date = mark.as(Date.self), date < end - range.seconds * 0.06 { Text(range.axis(date)).font(.system(size: 10)).foregroundStyle(ModaTheme.quiet) } }
+                }
+            }
+            .chartYAxis {
+                AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { mark in
+                    AxisGridLine().foregroundStyle(ModaTheme.separator)
+                    // 宽度一致，上下两张图的时间才能对齐。
+                    AxisValueLabel { if let number = mark.as(Double.self) { Text(unit(number)).font(.system(size: 10)).foregroundStyle(ModaTheme.quiet).frame(minWidth: 34, alignment: .trailing) } }
+                }
+            }
+            .chartOverlay { proxy in
+                GeometryReader { geometry in
+                    Rectangle().fill(.clear).contentShape(Rectangle()).onContinuousHover { phase in
+                        guard case .active(let location) = phase, let frame = proxy.plotFrame else { return onHover(nil) }
+                        onHover(proxy.value(atX: location.x - geometry[frame].minX))
+                    }
+                }
+            }
+    }
+}
+
+/// 图例里的一小块颜色。
+struct LegendItem: View {
+    let title: String
+    let color: Color
+    var line = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            RoundedRectangle(cornerRadius: line ? 1 : 2).fill(color).frame(width: 10, height: line ? 2 : 10).accessibilityHidden(true)
+            Text(title)
+        }
+    }
 }
 
 struct HistoryPage: View {
@@ -19,6 +71,7 @@ struct HistoryPage: View {
     @AppStorage("historyRange") private var range = HistoryRange.hour
     @AppStorage("usageSort") private var byCPU = false
     @ViewState private var apps: [HistoryApp]?
+    @ViewState private var sort: HistorySort?
     @ViewState private var showAll = false
     @ViewState private var confirmClear = false
     private let shortList = 15
@@ -32,11 +85,15 @@ struct HistoryPage: View {
         .task(id: "\(range.rawValue)-\(monitor.savedMinute)") { apps = await monitor.historyApps(range) }
 
         if let apps, !apps.isEmpty {
-            let sorted = apps.sorted { byCPU ? $0.cores > $1.cores : $0.memory > $1.memory }
+            let sorted = HistorySort.apply(sort, to: apps, byCPU: byCPU)
             let visible = showAll ? sorted : sorted.enumerated().filter { $0.offset < shortList || $0.element.id == controller.expandedHistory }.map(\.element)
             ModaSettingsCard {
-                columns(tr("应用", "App"), tr("平均", "Average"), tr("最高", "Peak"), tr("运行时长", "Active"))
-                    .font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet).frame(height: 32).accessibilityHidden(true)
+                HStack(spacing: 8) {
+                    header(.name, tr("应用", "App"), width: nil)
+                    header(.average, tr("平均", "Average"), width: 74)
+                    header(.peak, tr("最高", "Peak"), width: 74)
+                    header(.time, tr("运行时长", "Active"), width: 122)
+                }
                 LazyVStack(spacing: 0) {
                     ForEach(visible) { app in
                         ModaSettingsDivider()
@@ -67,7 +124,7 @@ struct HistoryPage: View {
                 }
                 Button(tr("取消"), role: .cancel) {}
             } message: {
-                Text(tr("清空后无法恢复。", "This can’t be undone."))
+                Text(tr("应用占用和供电历史都会清空，无法恢复。", "This clears app usage and power history. It can’t be undone."))
             }
         } else if apps != nil {
             ModaSettingsCard {
@@ -101,11 +158,25 @@ struct HistoryPage: View {
         .accessibilityHint(expanded ? tr("收起曲线", "Hide chart") : tr("展开曲线", "Show chart"))
     }
 
-    private func columns(_ name: String, _ average: String, _ peak: String, _ time: String) -> some View {
-        HStack(spacing: 8) {
-            Text(name).frame(maxWidth: .infinity, alignment: .leading)
-            numbers(average, peak, time)
+    private func header(_ column: HistorySort.Column, _ title: String, width: CGFloat?) -> some View {
+        let active = sort?.column == column ? sort : nil
+        return Button { sort = HistorySort.next(sort, clicking: column) } label: {
+            HStack(spacing: 4) {
+                Text(title).fontWeight(active == nil ? .regular : .semibold)
+                Image(systemName: active.map { $0.ascending ? "chevron.up" : "chevron.down" } ?? "chevron.up.chevron.down")
+                    .font(.system(size: 8, weight: .semibold)).opacity(active == nil ? 0.55 : 1).accessibilityHidden(true)
+            }
+            .font(ModaTypography.caption)
+            .foregroundStyle(active == nil ? ModaTheme.quiet : ModaTheme.accentText)
+            .lineLimit(1)
+            // 整列都能点，不只是文字。
+            .frame(maxWidth: width ?? .infinity, alignment: .leading)
+            .frame(height: 32)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(tr("按\(title)排序", "Sort by \(title)"))
+        .accessibilityValue(active.map { $0.ascending ? tr("正序", "Ascending") : tr("倒序", "Descending") } ?? "")
     }
 
     @ViewBuilder private func numbers(_ average: String, _ peak: String, _ time: String) -> some View {
@@ -187,12 +258,11 @@ struct HistoryChart: View {
         VStack(alignment: .leading, spacing: 6) {
             // 固定一行的位置，悬停时图表不会上下跳。
             HStack {
-                Text(hovered.map { "\(time($0.date))  \(byCPU ? label($0.cores, $0.peakCores) : label($0.memory, $0.peakMemory))" }
+                Text(hovered.map { "\(range.time($0.date))  \(byCPU ? label($0.cores, $0.peakCores) : label($0.memory, $0.peakMemory))" }
                     ?? tr("移动指针查看某一刻的数值", "Move the pointer over the chart for details"))
                 Spacer()
                 if !visibleSlowdowns.isEmpty {
-                    RoundedRectangle(cornerRadius: 2).fill(ModaTheme.danger.opacity(0.28)).frame(width: 10, height: 10).accessibilityHidden(true)
-                    Text(tr("卡顿时段", "Slowdown"))
+                    LegendItem(title: tr("卡顿时段", "Slowdown"), color: ModaTheme.danger.opacity(0.28))
                 }
             }
             .font(ModaTypography.caption.monospacedDigit())
@@ -217,33 +287,9 @@ struct HistoryChart: View {
                     PointMark(x: .value("", hovered.date), y: .value("", value(hovered))).foregroundStyle(ModaTheme.accent).symbolSize(36)
                 }
             }
-            .chartXScale(domain: start...end)
-            .chartYScale(domain: 0...max((points.map(value).max() ?? 0) * 1.15, byCPU ? 0.1 : 0.1))
-            .chartXAxis {
-                AxisMarks(values: .automatic(desiredCount: 5)) { mark in
-                    AxisGridLine().foregroundStyle(ModaTheme.separator)
-                    // 太靠右的标签会被切掉一半，不如不显示。
-                    AxisValueLabel { if let date = mark.as(Date.self), date < end - range.seconds * 0.06 { Text(axis(date)).font(.system(size: 10)).foregroundStyle(ModaTheme.quiet) } }
-                }
-            }
-            .chartYAxis {
-                AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) { mark in
-                    AxisGridLine().foregroundStyle(ModaTheme.separator)
-                    AxisValueLabel {
-                        if let number = mark.as(Double.self) {
-                            Text(byCPU ? tr("\(number.formatted()) 核", "\(number.formatted())") : "\(number.formatted()) GB").font(.system(size: 10)).foregroundStyle(ModaTheme.quiet)
-                        }
-                    }
-                }
-            }
-            .chartOverlay { proxy in
-                GeometryReader { geometry in
-                    Rectangle().fill(.clear).contentShape(Rectangle()).onContinuousHover { phase in
-                        guard case .active(let location) = phase, let frame = proxy.plotFrame,
-                              let date: Date = proxy.value(atX: location.x - geometry[frame].minX) else { return hovered = nil }
-                        hovered = Self.nearest(to: date, in: points, within: Double(range.step) * 60 * 2)
-                    }
-                }
+            .chartYScale(domain: 0...max((points.map(value).max() ?? 0) * 1.15, 0.1))
+            .historyAxes(range, end: end, unit: { byCPU ? tr("\($0.formatted()) 核", $0.formatted()) : "\($0.formatted()) GB" }) { date in
+                hovered = date.flatMap { Self.nearest(to: $0, in: points, within: Double(range.step) * 60 * 2) }
             }
             .frame(height: 132)
             .accessibilityLabel(tr("历史曲线", "History chart"))
@@ -257,17 +303,8 @@ struct HistoryChart: View {
     }
 
     /// 断开的时段没有数据，不能显示成旁边的数值。
-    static func nearest(to date: Date, in points: [HistoryPoint], within limit: TimeInterval) -> HistoryPoint? {
+    static func nearest<Point: TimelinePoint>(to date: Date, in points: [Point], within limit: TimeInterval) -> Point? {
         points.min { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }
             .flatMap { abs($0.date.timeIntervalSince(date)) <= limit ? $0 : nil }
-    }
-
-    private func time(_ date: Date) -> String {
-        date.formatted(Date.FormatStyle(date: range == .week ? .abbreviated : .omitted, time: .shortened, locale: ModaLocale.shared.locale))
-    }
-
-    private func axis(_ date: Date) -> String {
-        let style = Date.FormatStyle(locale: ModaLocale.shared.locale)
-        return range == .week ? date.formatted(style.month(.defaultDigits).day()) : date.formatted(style.hour().minute())
     }
 }

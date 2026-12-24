@@ -108,6 +108,73 @@ final class HistoryTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path + ".damaged"))
     }
 
+    // MARK: 排序
+
+    func testHeaderClicksCycleDescendingAscendingDefault() {
+        let first = HistorySort.next(nil, clicking: .peak)
+        XCTAssertEqual(first, HistorySort(column: .peak))
+        let second = HistorySort.next(first, clicking: .peak)
+        XCTAssertEqual(second, HistorySort(column: .peak, ascending: true))
+        XCTAssertNil(HistorySort.next(second, clicking: .peak))
+        // 换一列从倒序重新开始。
+        XCTAssertEqual(HistorySort.next(second, clicking: .name), HistorySort(column: .name))
+    }
+
+    func testSortingByEachColumn() {
+        func app(_ name: String, _ memory: Double, _ peak: Double, _ cores: Double, _ minutes: Int) -> HistoryApp {
+            HistoryApp(id: name, name: name, memory: memory, peakMemory: peak, cores: cores, peakCores: cores, minutes: minutes)
+        }
+        let apps = [app("b10", 1, 9, 3, 5), app("a", 3, 3, 1, 60), app("B2", 2, 5, 2, 60)]
+        func order(_ column: HistorySort.Column?, ascending: Bool = false, byCPU: Bool = false) -> [String] {
+            HistorySort.apply(column.map { HistorySort(column: $0, ascending: ascending) }, to: apps, byCPU: byCPU).map(\.name)
+        }
+        XCTAssertEqual(order(nil), ["a", "B2", "b10"])
+        XCTAssertEqual(order(nil, byCPU: true), ["b10", "B2", "a"])
+        XCTAssertEqual(order(.name, ascending: true), ["a", "B2", "b10"])
+        XCTAssertEqual(order(.name), ["b10", "B2", "a"])
+        XCTAssertEqual(order(.average, ascending: true), ["b10", "B2", "a"])
+        XCTAssertEqual(order(.peak), ["b10", "B2", "a"])
+        XCTAssertEqual(order(.peak, byCPU: true), ["b10", "B2", "a"])
+        // 时长相同的保持默认顺序，正序倒序都一样。
+        XCTAssertEqual(order(.time), ["a", "B2", "b10"])
+        XCTAssertEqual(order(.time, ascending: true), ["b10", "a", "B2"])
+    }
+
+    // MARK: 供电
+
+    func testPowerHistoryRoundTripPruneAndClear() async throws {
+        let store = HistoryStore(url: url)
+        func state(_ percent: Int?, plugged: Bool, _ input: Double?, _ load: Double?) -> PowerState {
+            PowerState(hasBattery: true, pluggedIn: plugged, percent: percent, inputWatts: input, loadWatts: load)
+        }
+        try await store.savePower(minute, state(80, plugged: false, 0, 20))
+        try await store.savePower(minute + 1, state(90, plugged: true, 45, 30))
+        try await store.savePower(minute + 5, state(91, plugged: true, nil, nil))
+        // 没有电池的 Mac 和读不到电量时都不记。
+        try await store.savePower(minute + 6, PowerState())
+        try await store.savePower(minute + 7, state(nil, plugged: true, 1, 1))
+        let points = try await store.power(since: start, step: 5)
+        XCTAssertEqual(points, [
+            PowerPoint(date: start, percent: 85, pluggedIn: true, inputWatts: 22.5, loadWatts: 25),
+            PowerPoint(date: start + 300, percent: 91, pluggedIn: true, inputWatts: nil, loadWatts: nil),
+        ])
+        try await store.save(minute + HistoryStore.keepMinutes + 2, [key("A"): usage(100)])
+        var count = try await store.power(since: start, step: 1).count
+        XCTAssertEqual(count, 1)
+        try await store.clear()
+        count = try await store.power(since: start, step: 1).count
+        XCTAssertEqual(count, 0)
+    }
+
+    func testPluggedSpansMergeAndBreakAtGaps() {
+        func point(_ offset: Double, _ plugged: Bool, _ segment: Int) -> PowerPoint {
+            PowerPoint(date: start + offset, percent: 50, pluggedIn: plugged, inputWatts: 0, loadWatts: 0, segment: segment)
+        }
+        let points = [point(0, true, 0), point(60, true, 0), point(120, false, 0), point(180, true, 0), point(7200, true, 1)]
+        XCTAssertEqual(PowerPoint.pluggedSpans(points, step: 1), [start...(start + 120), (start + 180)...(start + 240), (start + 7200)...(start + 7260)])
+        XCTAssertEqual(PowerPoint.pluggedSpans([], step: 1), [])
+    }
+
     // MARK: 画图
 
     func testGapsBreakTheLineAndHoverIgnoresThem() {
@@ -117,6 +184,6 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(points.map(\.segment), [0, 0, 0, 1, 1])
         XCTAssertEqual(HistoryChart.nearest(to: start + 70, in: points, within: 120)?.date, start + 60)
         XCTAssertNil(HistoryChart.nearest(to: start + 1800, in: points, within: 120))
-        XCTAssertNil(HistoryChart.nearest(to: start, in: [], within: 120))
+        XCTAssertNil(HistoryChart.nearest(to: start, in: [HistoryPoint](), within: 120))
     }
 }

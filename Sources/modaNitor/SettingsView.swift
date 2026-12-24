@@ -24,7 +24,7 @@ enum Page: String, CaseIterable, Hashable {
         case .usage: tr("零散的进程归到真正打开它的应用。点名称查看说明。", "Processes are grouped under the app that opened them. Click a name for details.")
         case .history: tr("查看每个应用和进程过去的占用，已经退出的也在。", "See past usage for every app and process, including ones that have quit.")
         case .sleep: tr("查看是谁不让 Mac 自动休眠。", "See what is stopping your Mac from sleeping on its own.")
-        case .power: tr("查看充电器和电池的情况。", "Check the charger and the battery.")
+        case .power: tr("查看充电器和电池现在和过去的情况。", "Check the charger and battery, now and over time.")
         case .slowdowns: tr("卡完再打开，也能查到当时谁占得最多。只存在这台 Mac 上。", "See what was using the most during a slowdown, even after it’s over. Stored on this Mac only.")
         case .general, .updates: nil
         }
@@ -341,6 +341,7 @@ struct PowerPage: View {
 
     var body: some View {
         let power = monitor.snapshot?.power ?? PowerState()
+        if power.hasBattery { PowerHistory(monitor: monitor) }
         ModaSettingsSection(tr("充电器", "Charger")) {
             if let watts = power.adapterWatts, watts > 0 {
                 ModaSettingRow(tr("供电功率", "Power"), detail: Diagnosis.isLowPower(watts, performanceCores: monitor.performanceCores)
