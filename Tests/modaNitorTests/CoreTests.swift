@@ -1,5 +1,9 @@
+import AppKit
 import Foundation
 import ModaAppCore
+import ModaDiagnostics
+import os
+import UserNotifications
 import XCTest
 @testable import modaNitor
 
@@ -36,12 +40,14 @@ final class CoreTests: XCTestCase {
 
     func testVirtualMachineBelongsToTheAppThatStartedIt() {
         let docker = "/Applications/Docker.app/Contents/MacOS/com.docker.backend"
-        let result = groups([process(10, docker), process(11, vm, owner: 10, memory: 4 * gigabyte)])
+        let raw = sample([process(10, docker), process(11, vm, owner: 10, memory: 4 * gigabyte)])
+        let grouped = Usage.group(raw, since: nil, arguments: { _ in [] })
+        let result = Dictionary(uniqueKeysWithValues: grouped.apps.map { ($0.id, $0) })
         XCTAssertEqual(result.count, 1)
         let app = result["/Applications/Docker.app"]
         XCTAssertEqual(app?.memory, 5 * gigabyte)
         XCTAssertEqual(app?.vmMemory, 4 * gigabyte)
-        XCTAssertEqual(app?.chain, ["com.docker.backend", "VirtualMachine"])
+        XCTAssertEqual(app.map { Usage.chain(for: $0, in: raw.processes, arguments: { _ in [] }) }, ["com.docker.backend", "VirtualMachine"])
         XCTAssertEqual(app?.isSystem, false)
     }
 
@@ -52,8 +58,9 @@ final class CoreTests: XCTestCase {
 
     func testChainStartsFromWhoeverOpenedTheLargestProcess() {
         let bundle = "/Applications/C.app/Contents/MacOS/"
-        let result = groups([process(10, bundle + "Updater"), process(20, bundle + "C"), process(21, bundle + "Renderer", owner: 20, memory: 3 * gigabyte)])
-        XCTAssertEqual(result.values.first?.chain, ["C", "Renderer"])
+        let raw = sample([process(10, bundle + "Updater"), process(20, bundle + "C"), process(21, bundle + "Renderer", owner: 20, memory: 3 * gigabyte)])
+        let app = Usage.group(raw, since: nil, arguments: { _ in [] }).apps.first
+        XCTAssertEqual(app.map { Usage.chain(for: $0, in: raw.processes, arguments: { _ in [] }) }, ["C", "Renderer"])
     }
 
     func testExitedOwnerFallsBackToTheProcessItself() {
@@ -220,9 +227,20 @@ final class CoreTests: XCTestCase {
         var log = SlowdownLog()
         feed(&log, .cpu, stride(from: 0, through: 20, by: 5))
         XCTAssertNil(log.events.first)
-        _ = log.feed(.cpu, usage: ["A": 1], at: start + 3600)
+        XCTAssertTrue(log.feed(.cpu, usage: ["A": 1], at: start + 3600))
         XCTAssertEqual(log.events.first?.end, start + 20)
         XCTAssertNil(log.current)
+
+        var calmLog = SlowdownLog()
+        feed(&calmLog, .memory, stride(from: 0, through: 20, by: 5))
+        XCTAssertTrue(calmLog.feed(nil, usage: [:], at: start + 3600))
+        XCTAssertEqual(calmLog.events.first?.end, start + 20)
+        XCTAssertNil(calmLog.current)
+
+        var pendingLog = SlowdownLog()
+        feed(&pendingLog, .cpu, stride(from: 0, through: 5, by: 5))
+        XCTAssertFalse(pendingLog.feed(.cpu, usage: ["A": 1], at: start + 3600))
+        XCTAssertTrue(pendingLog.events.isEmpty)
     }
 
     func testLogRoundTripAndCorruptFile() throws {
@@ -265,5 +283,529 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(Format.duration(3660), "1 hour 1 minute")
         XCTAssertEqual(Format.shortDuration(85_800), "23 h 50 min")
         XCTAssertEqual(Format.cores(1), "1.0 core")
+    }
+
+    // MARK: P0 通知与采样
+
+    @MainActor func testNotificationDelegateAuthRefreshAndRouting() async {
+        let suite = "modaNitorTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let client = MockNotificationClient()
+        client.status = .denied
+        let center = NotificationCenter()
+        let diagDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: diagDir) }
+        let diagnostics = DiagnosticCenter(directoryURL: diagDir)
+        var activations = 0
+        var opened: [Page] = []
+        let notifications = Notifications(
+            defaults: defaults,
+            client: client,
+            diagnostics: diagnostics,
+            notificationCenter: center,
+            activateApp: { activations += 1 }
+        )
+        notifications.onOpenPage = { opened.append($0) }
+        notifications.start()
+        XCTAssertTrue(client.delegate === notifications)
+        await waitUntil { notifications.denied }
+        XCTAssertTrue(notifications.denied)
+
+        client.status = .authorized
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        await waitUntil { !notifications.denied }
+        XCTAssertFalse(notifications.denied)
+
+        client.status = .denied
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        await waitUntil { notifications.denied }
+        XCTAssertTrue(notifications.denied)
+
+        XCTAssertEqual(Notifications.presentationOptions, [.banner, .sound])
+        notifications.handleNotificationResponse(identifier: "slow")
+        notifications.handleNotificationResponse(identifier: "sleep:/Applications/R.app")
+        notifications.handleNotificationResponse(identifier: Notifications.testIdentifier)
+        notifications.handleNotificationResponse(identifier: "other")
+        XCTAssertEqual(activations, 4)
+        XCTAssertEqual(opened, [.slowdowns, .sleep, .general])
+    }
+
+    @MainActor func testNotificationDefersStoreUntilAuthorizedAndHonorsToggleOff() async {
+        let suite = "modaNitorTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let client = MockNotificationClient()
+        var pendingContinuation: CheckedContinuation<Bool, Never>?
+        client.requestAuthorizationHandler = { _ in
+            await withCheckedContinuation { pendingContinuation = $0 }
+        }
+        let notifications = Notifications(defaults: defaults, client: client)
+        let enableSlow = Task { @MainActor in await notifications.setEnabled(.slow, true) }
+        await waitUntil { pendingContinuation != nil }
+        XCTAssertFalse(defaults.bool(forKey: Notifications.Kind.slow.rawValue))
+        XCTAssertFalse(notifications.binding(for: .slow).wrappedValue)
+        XCTAssertTrue(notifications.pending(Report(slow: .cpu, title: "Slow", detail: "Detail", findings: []), now: start).isEmpty)
+
+        pendingContinuation?.resume(returning: true)
+        pendingContinuation = nil
+        await enableSlow.value
+        XCTAssertTrue(defaults.bool(forKey: Notifications.Kind.slow.rawValue))
+        XCTAssertTrue(notifications.binding(for: .slow).wrappedValue)
+        XCTAssertFalse(notifications.denied)
+
+        let enableSleep = Task { @MainActor in await notifications.setEnabled(.sleep, true) }
+        await waitUntil { pendingContinuation != nil }
+        await notifications.setEnabled(.sleep, false)
+        pendingContinuation?.resume(returning: true)
+        await enableSleep.value
+        XCTAssertFalse(defaults.bool(forKey: Notifications.Kind.sleep.rawValue))
+        XCTAssertFalse(notifications.binding(for: .sleep).wrappedValue)
+    }
+
+    @MainActor func testNotificationSoundTestButtonAndErrorLogging() async {
+        let suite = "modaNitorTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.set(true, forKey: Notifications.Kind.slow.rawValue)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let client = MockNotificationClient()
+        let diagDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: diagDir) }
+        let diagnostics = DiagnosticCenter(directoryURL: diagDir)
+        let notifications = Notifications(defaults: defaults, client: client, diagnostics: diagnostics)
+
+        notifications.update(with: Report(slow: .cpu, title: "CPU", detail: "High", findings: []), now: start)
+        await waitUntil { client.addedRequests.count == 1 }
+        XCTAssertEqual(client.addedRequests.first?.content.sound, .default)
+
+        let sent = await notifications.sendTestNotification()
+        XCTAssertTrue(sent)
+        XCTAssertEqual(client.addedRequests.last?.identifier, Notifications.testIdentifier)
+        XCTAssertEqual(client.addedRequests.last?.content.sound, .default)
+
+        client.requestAuthorizationResult = .success(false)
+        let countBeforeDenied = client.addedRequests.count
+        let sentWhenDenied = await notifications.sendTestNotification()
+        XCTAssertFalse(sentWhenDenied)
+        XCTAssertTrue(notifications.denied)
+        XCTAssertEqual(client.addedRequests.count, countBeforeDenied)
+
+        client.addError = NSError(domain: "modaNitorTests", code: 42, userInfo: [NSLocalizedDescriptionKey: "delivery boom"])
+        let delivered = await notifications.deliver(id: "slow", title: "CPU", body: "High").value
+        XCTAssertFalse(delivered)
+        let errors = diagnostics.recentEntries(levels: [.error], category: "notifications")
+        XCTAssertEqual(errors.last?.event, "delivery_failed")
+        XCTAssertEqual(errors.last?.fields["id"], "slow")
+    }
+
+    func testSamplerSkipsExactUsageAndBackgroundPSForOtherUID() {
+        let table = [
+            ProcessTableEntry(pid: 10, ppid: 1, uid: 501, started: 1, name: "mine"),
+            ProcessTableEntry(pid: 1, ppid: 0, uid: 0, started: 1, name: "launchd"),
+        ]
+        var exactCalls: [pid_t] = []
+        var psCalls = 0
+        var order: [String] = []
+        let idle = Sampler.take(
+            includeEstimated: false,
+            myUID: 501,
+            table: table,
+            exactUsage: { pid in exactCalls.append(pid); order.append("exact"); return (100, 200) },
+            taskInfoUsage: { _ in nil },
+            estimatedUsage: { psCalls += 1; order.append("ps"); return [1: (10, 50)] },
+            executablePath: { pid, _, _ in "/bin/\(pid)" },
+            responsible: { $0 },
+            uptimeNanos: { order.append("uptime"); return 100 },
+            hostTicks: { order.append("hostTicks"); return (1, 2) },
+            pressure: .normal,
+            swapUsed: 0
+        )
+        XCTAssertEqual(exactCalls, [10])
+        XCTAssertEqual(psCalls, 0)
+        XCTAssertEqual(order, ["exact", "uptime", "hostTicks"])
+        XCTAssertEqual(idle.processes[10]?.estimated, false)
+        XCTAssertEqual(idle.processes[10]?.source, .exact)
+        XCTAssertNil(idle.processes[1])
+
+        exactCalls = []
+        order = []
+        let active = Sampler.take(
+            includeEstimated: true,
+            myUID: 501,
+            table: table,
+            exactUsage: { pid in exactCalls.append(pid); order.append("exact"); return (100, 200) },
+            taskInfoUsage: { _ in nil },
+            estimatedUsage: { psCalls += 1; order.append("ps"); return [1: (10, 50)] },
+            executablePath: { pid, _, _ in "/bin/\(pid)" },
+            responsible: { $0 },
+            uptimeNanos: { order.append("uptime"); return 200 },
+            hostTicks: { order.append("hostTicks"); return (1, 2) },
+            pressure: .normal,
+            swapUsed: 0
+        )
+        XCTAssertEqual(exactCalls, [10])
+        XCTAssertEqual(psCalls, 1)
+        XCTAssertEqual(order, ["exact", "ps", "uptime", "hostTicks"])
+        XCTAssertEqual(active.processes[1]?.estimated, true)
+        XCTAssertEqual(active.processes[1]?.source, .ps)
+        XCTAssertEqual(active.estimatedUptimeNanos, 200)
+    }
+
+    func testSamplerUsesTaskInfoFallbackWithoutPS() {
+        let table = [ProcessTableEntry(pid: 20, ppid: 1, uid: 501, started: 1, name: "tool")]
+        var psCalls = 0
+        let sample = Sampler.take(
+            includeEstimated: true,
+            myUID: 501,
+            table: table,
+            exactUsage: { _ in nil },
+            taskInfoUsage: { _ in (123, 456) },
+            estimatedUsage: { psCalls += 1; return [:] },
+            executablePath: { _, _, _ in "/usr/bin/tool" },
+            responsible: { $0 },
+            uptimeNanos: { 100 },
+            hostTicks: { (0, 0) },
+            pressure: .normal,
+            swapUsed: 0
+        )
+        XCTAssertEqual(psCalls, 0)
+        XCTAssertEqual(sample.processes[20]?.estimated, true)
+        XCTAssertEqual(sample.processes[20]?.source, .taskInfo)
+        XCTAssertEqual(sample.processes[20]?.cpuNanos, 123)
+        XCTAssertEqual(sample.processes[20]?.memory, 456)
+    }
+
+    func testSamplerReusesCachedEstimatedAndThrottlesRefresh() {
+        let table = [
+            ProcessTableEntry(pid: 1, ppid: 0, uid: 0, started: 100, name: "launchd"),
+            ProcessTableEntry(pid: 2, ppid: 0, uid: 0, started: 200, name: "reused"),
+        ]
+        var psCalls = 0
+        let cache = PSCache(
+            readings: [
+                ProcessIdentity(pid: 1, started: 100): PSCachedReading(cpuNanos: 50, memory: 500, cores: 0.25),
+                ProcessIdentity(pid: 2, started: 100): PSCachedReading(cpuNanos: 70, memory: 700, cores: 0.5),
+            ],
+            uptimeNanos: 99,
+            refreshedAt: start
+        )
+        let sample = Sampler.take(
+            includeEstimated: false,
+            psCache: cache,
+            myUID: 501,
+            table: table,
+            exactUsage: { _ in nil },
+            taskInfoUsage: { _ in nil },
+            estimatedUsage: { psCalls += 1; return [:] },
+            executablePath: { pid, _, _ in "/sbin/\(pid)" },
+            responsible: { $0 },
+            uptimeNanos: { 150 },
+            hostTicks: { (0, 0) },
+            pressure: .normal,
+            swapUsed: 0
+        )
+        XCTAssertEqual(psCalls, 0)
+        XCTAssertEqual(sample.processes[1]?.memory, 500)
+        XCTAssertEqual(sample.processes[1]?.estimated, true)
+        XCTAssertEqual(sample.processes[1]?.source, .ps)
+        XCTAssertEqual(sample.processes[1]?.cachedCores, 0.25)
+        XCTAssertNil(sample.processes[2])
+        XCTAssertEqual(sample.estimatedUptimeNanos, 99)
+
+        XCTAssertFalse(Monitor.shouldRefreshEstimated(isWatched: false, isSlowdownActive: false, lastRefresh: nil, now: start))
+        XCTAssertFalse(Monitor.shouldRefreshEstimated(isWatched: false, isSlowdownActive: false, lastRefresh: start - 100, now: start))
+        XCTAssertTrue(Monitor.shouldRefreshEstimated(isWatched: true, isSlowdownActive: false, lastRefresh: nil, now: start))
+        XCTAssertFalse(Monitor.shouldRefreshEstimated(isWatched: true, isSlowdownActive: false, lastRefresh: start, now: start + Monitor.psFallbackInterval - 1))
+        XCTAssertTrue(Monitor.shouldRefreshEstimated(isWatched: true, isSlowdownActive: false, lastRefresh: start, now: start + Monitor.psFallbackInterval))
+        XCTAssertTrue(Monitor.shouldRefreshEstimated(isWatched: false, isSlowdownActive: true, lastRefresh: nil, now: start))
+        XCTAssertFalse(Monitor.shouldRefreshEstimated(isWatched: false, isSlowdownActive: true, lastRefresh: start, now: start + Monitor.psFallbackInterval - 1))
+        XCTAssertTrue(Monitor.shouldRefreshEstimated(isWatched: false, isSlowdownActive: true, lastRefresh: start, now: start + Monitor.psFallbackInterval))
+    }
+
+    func testPSSteadyCPURateAcrossCachedTicksAndHistory() throws {
+        let entry = [ProcessTableEntry(pid: 88, ppid: 1, uid: 0, started: 1, name: "WindowServer")]
+        var psCalls = 0
+        func take(_ includePS: Bool, cache: PSCache?, at seconds: UInt64, cpuSeconds: UInt64) -> RawSample {
+            Sampler.take(
+                includeEstimated: includePS,
+                psCache: cache,
+                myUID: 501,
+                table: entry,
+                exactUsage: { _ in nil },
+                taskInfoUsage: { _ in nil },
+                estimatedUsage: { psCalls += 1; return [88: (cpuSeconds * 1_000_000_000, 100 << 20)] },
+                executablePath: { _, _, _ in "/System/Library/WindowServer" },
+                responsible: { $0 },
+                uptimeNanos: { seconds * 1_000_000_000 },
+                hostTicks: { (seconds, seconds * 2) },
+                pressure: .normal,
+                swapUsed: 0
+            )
+        }
+        let raw0 = take(true, cache: nil, at: 0, cpuSeconds: 10)
+        var cache = Monitor.makePSCache(from: raw0, at: start)
+        let raw30 = take(true, cache: cache, at: 30, cpuSeconds: 25)
+        cache = Monitor.makePSCache(from: raw30, at: start + 30)
+        XCTAssertEqual(psCalls, 2)
+
+        var previous = raw0
+        let firstGroup = Usage.group(raw30, since: previous, arguments: { _ in [] })
+        XCTAssertEqual(try XCTUnwrap(firstGroup.apps.first).cores, 0.5, accuracy: 0.001)
+        previous = raw30
+
+        var accumulator = MinuteAccumulator()
+        let baseMinute = Date(timeIntervalSince1970: 1_800_000_000)
+        for offset in stride(from: 33, through: 57, by: 3) {
+            let cached = take(false, cache: cache, at: UInt64(offset), cpuSeconds: 0)
+            let grouped = Usage.group(cached, since: previous, arguments: { _ in [] })
+            XCTAssertEqual(try XCTUnwrap(grouped.apps.first).cores, 0.5, accuracy: 0.001)
+            _ = accumulator.add(grouped.apps, at: baseMinute + Double(offset - 33))
+            previous = cached
+        }
+        XCTAssertEqual(psCalls, 2)
+        let flushed = try XCTUnwrap(accumulator.flush())
+        XCTAssertEqual(try XCTUnwrap(flushed.rows.values.first).cores, 0.5, accuracy: 0.001)
+
+        let raw60 = take(true, cache: cache, at: 60, cpuSeconds: 25)
+        let decayed = Usage.group(raw60, since: previous, arguments: { _ in [] })
+        XCTAssertEqual(try XCTUnwrap(decayed.apps.first).cores, 0.0, accuracy: 0.001)
+        XCTAssertEqual(psCalls, 3)
+    }
+
+    func testTaskInfoUsesNormalElapsedWhilePSCacheActive() throws {
+        let table = [
+            ProcessTableEntry(pid: 1, ppid: 0, uid: 0, started: 1, name: "launchd"),
+            ProcessTableEntry(pid: 20, ppid: 1, uid: 501, started: 1, name: "tool"),
+        ]
+        let stalePS = PSCache(
+            readings: [ProcessIdentity(pid: 1, started: 1): PSCachedReading(cpuNanos: 10_000_000_000, memory: 500, cores: 0.4)],
+            uptimeNanos: 0,
+            refreshedAt: start
+        )
+        let raw1 = Sampler.take(
+            includeEstimated: false,
+            psCache: stalePS,
+            myUID: 501,
+            table: table,
+            exactUsage: { _ in nil },
+            taskInfoUsage: { _ in (1_000_000_000, 100) },
+            estimatedUsage: { XCTFail("unexpected ps"); return [:] },
+            executablePath: { pid, _, _ in "/opt/\(pid)" },
+            responsible: { $0 },
+            uptimeNanos: { 10_000_000_000 },
+            hostTicks: { (0, 0) },
+            pressure: .normal,
+            swapUsed: 0
+        )
+        let raw2 = Sampler.take(
+            includeEstimated: false,
+            psCache: stalePS,
+            myUID: 501,
+            table: table,
+            exactUsage: { _ in nil },
+            taskInfoUsage: { _ in (2_500_000_000, 100) },
+            estimatedUsage: { XCTFail("unexpected ps"); return [:] },
+            executablePath: { pid, _, _ in "/opt/\(pid)" },
+            responsible: { $0 },
+            uptimeNanos: { 13_000_000_000 },
+            hostTicks: { (0, 0) },
+            pressure: .normal,
+            swapUsed: 0
+        )
+        let apps = Dictionary(uniqueKeysWithValues: Usage.group(raw2, since: raw1, arguments: { _ in [] }).apps.map { ($0.id, $0) })
+        XCTAssertEqual(try XCTUnwrap(apps["/opt/20"]).cores, 0.5, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(apps["/opt/1"]).cores, 0.4, accuracy: 0.001)
+
+        let rebuilt = Monitor.makePSCache(from: raw2, at: start + 13)
+        XCTAssertNotNil(rebuilt.readings[ProcessIdentity(pid: 1, started: 1)])
+        XCTAssertNil(rebuilt.readings[ProcessIdentity(pid: 20, started: 1)])
+    }
+
+    func testEstimatedTriggerCoversWatchedAndSlowdownWhileIdleStaysZeroFork() {
+        let base = sample([], at: 0, busy: 0, total: 100)
+        func run(
+            watched: Bool,
+            slowActive: Bool,
+            cache: PSCache?,
+            pressure: MemoryPressure = .normal,
+            busy: UInt64 = 20,
+            now: Date = start
+        ) -> (calls: [Bool], refreshed: Bool) {
+            var calls: [Bool] = []
+            let (_, _, refreshed) = Monitor.sample(
+                since: base,
+                hot: false,
+                isWatched: watched,
+                isSlowdownActive: slowActive,
+                psCache: cache,
+                now: now,
+                take: { includePS, _ in
+                    calls.append(includePS)
+                    return RawSample(uptimeNanos: 3_000_000_000, processes: [:], hostTicks: (busy, 200), pressure: pressure, swapUsed: 0)
+                },
+                blockers: { [] },
+                power: { PowerState() }
+            )
+            return (calls, refreshed)
+        }
+
+        let idle = run(watched: false, slowActive: false, cache: nil)
+        XCTAssertEqual(idle.calls, [false])
+        XCTAssertFalse(idle.refreshed)
+
+        let suddenMemory = run(watched: false, slowActive: false, cache: nil, pressure: .warning)
+        XCTAssertEqual(suddenMemory.calls, [false, true])
+        XCTAssertTrue(suddenMemory.refreshed)
+
+        let suddenCPU = run(watched: false, slowActive: false, cache: nil, busy: 95)
+        XCTAssertEqual(suddenCPU.calls, [false, true])
+        XCTAssertTrue(suddenCPU.refreshed)
+
+        let freshCache = PSCache(readings: [:], uptimeNanos: 0, refreshedAt: start)
+        let throttledSlow = run(watched: false, slowActive: true, cache: freshCache, pressure: .warning, now: start + 10)
+        XCTAssertEqual(throttledSlow.calls, [false])
+        XCTAssertFalse(throttledSlow.refreshed)
+    }
+
+    @MainActor func testNotificationCatchDoesNotClobberNewerEnable() async {
+        let suite = "modaNitorTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let client = MockNotificationClient()
+        var attempts = 0
+        client.requestAuthorizationHandler = { _ in
+            attempts += 1
+            if attempts == 1 {
+                throw NSError(domain: "modaNitorTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "transient"])
+            }
+            return true
+        }
+        var statusContinuation: CheckedContinuation<UNAuthorizationStatus, Never>?
+        client.authorizationStatusHandler = {
+            await withCheckedContinuation { statusContinuation = $0 }
+        }
+        let notifications = Notifications(defaults: defaults, client: client)
+        let first = Task { @MainActor in await notifications.setEnabled(.slow, true) }
+        await waitUntil { statusContinuation != nil }
+
+        await notifications.setEnabled(.slow, true)
+        XCTAssertTrue(defaults.bool(forKey: Notifications.Kind.slow.rawValue))
+        statusContinuation?.resume(returning: .denied)
+        await first.value
+
+        XCTAssertTrue(defaults.bool(forKey: Notifications.Kind.slow.rawValue))
+        XCTAssertTrue(notifications.binding(for: .slow).wrappedValue)
+    }
+
+    func testPathCacheKeyedByIdentityAndPrunes() {
+        let cache = Sampler.PathCache()
+        var calls = 0
+        XCTAssertEqual(cache.path(for: 10, started: 1, name: "a") { _ in calls += 1; return "/a" }, "/a")
+        XCTAssertEqual(cache.path(for: 10, started: 1, name: "a") { _ in calls += 1; return "/b" }, "/a")
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(cache.path(for: 10, started: 2, name: "b") { _ in calls += 1; return "/b" }, "/b")
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(cache.path(for: 10, started: 2, name: "newexec") { _ in calls += 1; return "/newexec" }, "/newexec")
+        XCTAssertEqual(calls, 3)
+        XCTAssertNil(cache.path(for: 11, started: 1, name: "gone") { _ in calls += 1; return nil })
+        XCTAssertNil(cache.path(for: 11, started: 1, name: "gone") { _ in calls += 1; return "/c" })
+        XCTAssertEqual(calls, 4)
+        cache.prune(keeping: [PathCacheKey(pid: 10, started: 2, name: "newexec")])
+        XCTAssertEqual(cache.count, 1)
+    }
+
+    func testBundleNameCacheInvalidatesOnLocaleChange() {
+        let center = NotificationCenter()
+        let state = OSAllocatedUnfairLock(initialState: (calls: 0, label: "First"))
+        let cache = BundleNameCache(notificationCenter: center) { _ in
+            state.withLock {
+                $0.calls += 1
+                return $0.label
+            }
+        }
+        XCTAssertEqual(cache.name(for: "/Applications/Demo.app"), "First")
+        XCTAssertEqual(cache.name(for: "/Applications/Demo.app"), "First")
+        XCTAssertEqual(state.withLock(\.calls), 1)
+        state.withLock { $0.label = "Second" }
+        center.post(name: ModaLocale.changedNotification, object: nil)
+        XCTAssertEqual(cache.name(for: "/Applications/Demo.app"), "Second")
+        XCTAssertEqual(state.withLock(\.calls), 2)
+    }
+
+    func testBundleNameCacheIgnoresStaleWriteAfterInvalidation() {
+        let center = NotificationCenter()
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let cache = BundleNameCache(notificationCenter: center) { _ in
+            let current = calls.withLock {
+                $0 += 1
+                return $0
+            }
+            if current == 1 {
+                center.post(name: ModaLocale.changedNotification, object: nil)
+                return "Stale"
+            }
+            return "Fresh"
+        }
+        XCTAssertEqual(cache.name(for: "/Applications/Demo.app"), "Stale")
+        XCTAssertEqual(cache.name(for: "/Applications/Demo.app"), "Fresh")
+        XCTAssertEqual(cache.name(for: "/Applications/Demo.app"), "Fresh")
+        XCTAssertEqual(calls.withLock { $0 }, 2)
+    }
+
+    func testLazyUsageChainSkipsArgumentsDuringGrouping() throws {
+        let raw = sample([
+            process(10, "/bin/bash", ppid: 1, owner: 20),
+            process(20, "/Applications/App.app/Contents/MacOS/App", ppid: 10, owner: 20),
+            process(21, "/Applications/App.app/Contents/MacOS/Worker", ppid: 20, owner: 20, memory: 3 * gigabyte),
+        ])
+        var argumentCalls: [pid_t] = []
+        let grouped = Usage.group(raw, since: nil, arguments: { pid in
+            argumentCalls.append(pid)
+            return ["bash", "/x/runner.sh"]
+        }, bundleName: { _ in "App" })
+        XCTAssertTrue(argumentCalls.isEmpty)
+        let app = try XCTUnwrap(grouped.apps.first { $0.id == "/Applications/App.app" })
+        let chain = Usage.chain(for: app, in: raw.processes) { pid in
+            argumentCalls.append(pid)
+            return ["bash", "/x/runner.sh"]
+        }
+        XCTAssertEqual(chain, ["runner.sh", "App", "Worker"])
+        XCTAssertEqual(argumentCalls, [10])
+    }
+
+    @MainActor private func waitUntil(_ condition: @escaping @MainActor () -> Bool) async {
+        for _ in 0..<100 where !condition() {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+}
+
+@MainActor
+private final class MockNotificationClient: NotificationCenterClient {
+    var delegate: UNUserNotificationCenterDelegate?
+    var status: UNAuthorizationStatus = .notDetermined
+    var authorizationStatusHandler: (() async -> UNAuthorizationStatus)?
+    var requestAuthorizationResult: Result<Bool, Error> = .success(true)
+    var requestAuthorizationHandler: ((UNAuthorizationOptions) async throws -> Bool)?
+    var addError: Error?
+    var addedRequests: [UNNotificationRequest] = []
+
+    func authorizationStatus() async -> UNAuthorizationStatus {
+        if let authorizationStatusHandler {
+            return await authorizationStatusHandler()
+        }
+        return status
+    }
+
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
+        if let requestAuthorizationHandler {
+            return try await requestAuthorizationHandler(options)
+        }
+        return try requestAuthorizationResult.get()
+    }
+
+    func add(_ request: UNNotificationRequest) async throws {
+        if let addError { throw addError }
+        addedRequests.append(request)
     }
 }

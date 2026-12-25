@@ -1,5 +1,41 @@
 import Darwin
 import Foundation
+import os
+
+struct ProcessIdentity: Hashable, Sendable {
+    let pid: pid_t
+    let started: UInt64
+}
+
+struct PathCacheKey: Hashable, Sendable {
+    let pid: pid_t
+    let started: UInt64
+    let name: String
+}
+
+enum ReadingSource: Equatable, Sendable {
+    case exact, taskInfo, ps
+}
+
+struct PSCachedReading: Equatable, Sendable {
+    let cpuNanos: UInt64
+    let memory: UInt64
+    let cores: Double?
+}
+
+struct PSCache: Equatable, Sendable {
+    let readings: [ProcessIdentity: PSCachedReading]
+    let uptimeNanos: UInt64
+    let refreshedAt: Date
+}
+
+struct ProcessTableEntry: Equatable, Sendable {
+    let pid: pid_t
+    let ppid: pid_t
+    let uid: uid_t
+    let started: UInt64
+    let name: String
+}
 
 /// 单个进程在某一刻的原始读数。
 struct ProcessReading: Equatable, Sendable {
@@ -13,8 +49,35 @@ struct ProcessReading: Equatable, Sendable {
     let responsible: pid_t
     let cpuNanos: UInt64
     let memory: UInt64
-    /// 其他用户的进程读不到精确占用，用 ps 的常驻内存估计。
-    let estimated: Bool
+    let source: ReadingSource
+    let cachedCores: Double?
+    /// 其他用户的进程读不到精确占用，用系统回退或 ps 的常驻内存估计。
+    var estimated: Bool { source != .exact }
+
+    init(
+        pid: pid_t,
+        ppid: pid_t,
+        uid: uid_t,
+        started: UInt64,
+        path: String,
+        responsible: pid_t,
+        cpuNanos: UInt64,
+        memory: UInt64,
+        estimated: Bool = false,
+        source: ReadingSource? = nil,
+        cachedCores: Double? = nil
+    ) {
+        self.pid = pid
+        self.ppid = ppid
+        self.uid = uid
+        self.started = started
+        self.path = path
+        self.responsible = responsible
+        self.cpuNanos = cpuNanos
+        self.memory = memory
+        self.source = source ?? (estimated ? .ps : .exact)
+        self.cachedCores = cachedCores
+    }
 }
 
 struct RawSample: Sendable {
@@ -24,6 +87,23 @@ struct RawSample: Sendable {
     let hostTicks: (busy: UInt64, total: UInt64)
     let pressure: MemoryPressure
     let swapUsed: UInt64
+    let estimatedUptimeNanos: UInt64?
+
+    init(
+        uptimeNanos: UInt64,
+        processes: [pid_t: ProcessReading],
+        hostTicks: (busy: UInt64, total: UInt64),
+        pressure: MemoryPressure,
+        swapUsed: UInt64,
+        estimatedUptimeNanos: UInt64? = nil
+    ) {
+        self.uptimeNanos = uptimeNanos
+        self.processes = processes
+        self.hostTicks = hostTicks
+        self.pressure = pressure
+        self.swapUsed = swapUsed
+        self.estimatedUptimeNanos = estimatedUptimeNanos
+    }
 }
 
 enum MemoryPressure: Int32, Sendable {
@@ -31,6 +111,36 @@ enum MemoryPressure: Int32, Sendable {
 }
 
 enum Sampler {
+    final class PathCache: @unchecked Sendable {
+        private let storage = OSAllocatedUnfairLock<[PathCacheKey: String?]>(initialState: [:])
+
+        var count: Int {
+            storage.withLock(\.count)
+        }
+
+        func path(for pid: pid_t, started: UInt64, name: String, resolve: (pid_t) -> String?) -> String? {
+            let key = PathCacheKey(pid: pid, started: started, name: name)
+            if let cached = storage.withLock({ $0[key] }) {
+                return cached
+            }
+            let resolved = resolve(pid)
+            storage.withLock { $0[key] = resolved }
+            return resolved
+        }
+
+        func prune(keeping alive: Set<PathCacheKey>) {
+            storage.withLock { cache in
+                cache = cache.filter { alive.contains($0.key) }
+            }
+        }
+
+        func clear() {
+            storage.withLock { $0.removeAll() }
+        }
+    }
+
+    static let pathCache = PathCache()
+
     // 苹果未公开的接口，活动监视器也用它判断进程归属。系统移除后自动退回到「进程归自己」。
     private static let responsiblePID: (@convention(c) (pid_t) -> pid_t)? = {
         guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid") else { return nil }
@@ -43,32 +153,115 @@ enum Sampler {
         return Double(info.numer) / Double(info.denom)
     }()
 
-    static func take() -> RawSample {
+    static func take(
+        includeEstimated: Bool = false,
+        psCache: PSCache? = nil
+    ) -> RawSample {
         let table = processTable()
-        var usage: [pid_t: (cpu: UInt64, memory: UInt64)] = [:]
-        var denied = false
-        for entry in table {
-            if let reading = exactUsage(entry.pid) { usage[entry.pid] = reading } else { denied = true }
-        }
-        let fallback = denied ? estimatedUsage() : [:]
-        var processes: [pid_t: ProcessReading] = [:]
-        for entry in table {
-            let exact = usage[entry.pid]
-            guard let used = exact ?? fallback[entry.pid] else { continue }
-            let owner = responsiblePID?(entry.pid) ?? entry.pid
-            processes[entry.pid] = ProcessReading(
-                pid: entry.pid, ppid: entry.ppid, uid: entry.uid, started: entry.started,
-                path: executablePath(entry.pid) ?? entry.name,
-                responsible: owner > 0 ? owner : entry.pid,
-                cpuNanos: used.cpu, memory: used.memory, estimated: exact == nil
-            )
-        }
-        return RawSample(
-            uptimeNanos: DispatchTime.now().uptimeNanoseconds,
-            processes: processes,
-            hostTicks: hostTicks(),
+        let sample = take(
+            includeEstimated: includeEstimated,
+            psCache: psCache,
+            myUID: getuid(),
+            table: table,
+            exactUsage: exactUsage,
+            taskInfoUsage: taskInfoUsage,
+            estimatedUsage: estimatedUsage,
+            executablePath: { executablePath($0, started: $1, name: $2) },
+            responsible: { responsiblePID?($0) ?? $0 },
+            uptimeNanos: { DispatchTime.now().uptimeNanoseconds },
+            hostTicks: hostTicks,
             pressure: MemoryPressure(rawValue: sysctlValue("kern.memorystatus_vm_pressure_level") ?? 1) ?? .normal,
             swapUsed: (sysctlValue("vm.swapusage") as xsw_usage?)?.xsu_used ?? 0
+        )
+        pathCache.prune(keeping: Set(table.map { PathCacheKey(pid: $0.pid, started: $0.started, name: $0.name) }))
+        return sample
+    }
+
+    static func take(
+        includeEstimated: Bool = false,
+        psCache: PSCache? = nil,
+        myUID: uid_t,
+        table: [ProcessTableEntry],
+        exactUsage: (pid_t) -> (cpu: UInt64, memory: UInt64)?,
+        taskInfoUsage: (pid_t) -> (cpu: UInt64, memory: UInt64)?,
+        estimatedUsage: () -> [pid_t: (cpu: UInt64, memory: UInt64)],
+        executablePath: (pid_t, UInt64, String) -> String?,
+        responsible: (pid_t) -> pid_t,
+        uptimeNanos: () -> UInt64,
+        hostTicks: () -> (busy: UInt64, total: UInt64),
+        pressure: MemoryPressure,
+        swapUsed: UInt64
+    ) -> RawSample {
+        var exact: [pid_t: (cpu: UInt64, memory: UInt64)] = [:]
+        var taskFallback: [pid_t: (cpu: UInt64, memory: UInt64)] = [:]
+        var needsEstimate = false
+        for entry in table {
+            if entry.uid == myUID || myUID == 0 {
+                if let reading = exactUsage(entry.pid) {
+                    exact[entry.pid] = reading
+                } else if let reading = taskInfoUsage(entry.pid) {
+                    taskFallback[entry.pid] = reading
+                } else {
+                    needsEstimate = true
+                }
+            } else {
+                needsEstimate = true
+            }
+        }
+        let ranPS = includeEstimated && needsEstimate
+        let psFallback = ranPS ? estimatedUsage() : [:]
+        let sampledUptime = uptimeNanos()
+        let sampledHostTicks = hostTicks()
+        var processes: [pid_t: ProcessReading] = [:]
+        for entry in table {
+            let identity = ProcessIdentity(pid: entry.pid, started: entry.started)
+            let reading: (cpu: UInt64, memory: UInt64)
+            let source: ReadingSource
+            let cachedCores: Double?
+            if let value = exact[entry.pid] {
+                reading = value
+                source = .exact
+                cachedCores = nil
+            } else if let value = taskFallback[entry.pid] {
+                reading = value
+                source = .taskInfo
+                cachedCores = nil
+            } else if let value = psFallback[entry.pid] {
+                reading = value
+                source = .ps
+                if let prev = psCache?.readings[identity],
+                   let prevUptime = psCache?.uptimeNanos,
+                   sampledUptime > prevUptime {
+                    cachedCores = value.cpu > prev.cpuNanos
+                        ? Double(value.cpu - prev.cpuNanos) / Double(sampledUptime - prevUptime)
+                        : 0
+                } else {
+                    cachedCores = nil
+                }
+            } else if !ranPS, let cached = psCache?.readings[identity] {
+                reading = (cached.cpuNanos, cached.memory)
+                source = .ps
+                cachedCores = cached.cores
+            } else {
+                continue
+            }
+            let owner = responsible(entry.pid)
+            processes[entry.pid] = ProcessReading(
+                pid: entry.pid, ppid: entry.ppid, uid: entry.uid, started: entry.started,
+                path: executablePath(entry.pid, entry.started, entry.name) ?? entry.name,
+                responsible: owner > 0 ? owner : entry.pid,
+                cpuNanos: reading.cpu, memory: reading.memory,
+                source: source, cachedCores: cachedCores
+            )
+        }
+        let sampleEstimatedUptime = ranPS ? sampledUptime : psCache?.uptimeNanos
+        return RawSample(
+            uptimeNanos: sampledUptime,
+            processes: processes,
+            hostTicks: sampledHostTicks,
+            pressure: pressure,
+            swapUsed: swapUsed,
+            estimatedUptimeNanos: sampleEstimatedUptime
         )
     }
 
@@ -88,7 +281,7 @@ enum Sampler {
         return UInt64(time.tv_sec) * 1_000_000 + UInt64(time.tv_usec)
     }
 
-    private static func processTable() -> [(pid: pid_t, ppid: pid_t, uid: uid_t, started: UInt64, name: String)] {
+    private static func processTable() -> [ProcessTableEntry] {
         var mib = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0 else { return [] }
@@ -101,7 +294,13 @@ enum Sampler {
             let name = withUnsafeBytes(of: info.kp_proc.p_comm) { bytes in
                 String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
             }
-            return (info.kp_proc.p_pid, info.kp_eproc.e_ppid, info.kp_eproc.e_ucred.cr_uid, startTime(info), name)
+            return ProcessTableEntry(
+                pid: info.kp_proc.p_pid,
+                ppid: info.kp_eproc.e_ppid,
+                uid: info.kp_eproc.e_ucred.cr_uid,
+                started: startTime(info),
+                name: name
+            )
         }
     }
 
@@ -112,6 +311,14 @@ enum Sampler {
         }
         guard status == 0 else { return nil }
         return (UInt64(Double(info.ri_user_time + info.ri_system_time) * timebase), info.ri_phys_footprint)
+    }
+
+    private static func taskInfoUsage(_ pid: pid_t) -> (cpu: UInt64, memory: UInt64)? {
+        var info = proc_taskinfo()
+        let expected = Int32(MemoryLayout<proc_taskinfo>.stride)
+        let size = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, expected)
+        guard size == expected else { return nil }
+        return (UInt64(Double(info.pti_total_user + info.pti_total_system) * timebase), info.pti_resident_size)
     }
 
     private static func estimatedUsage() -> [pid_t: (cpu: UInt64, memory: UInt64)] {
@@ -137,6 +344,10 @@ enum Sampler {
             result[pid] = (UInt64(seconds * 1e9), rss * 1024)
         }
         return result
+    }
+
+    static func executablePath(_ pid: pid_t, started: UInt64, name: String) -> String? {
+        pathCache.path(for: pid, started: started, name: name, resolve: executablePath)
     }
 
     static func executablePath(_ pid: pid_t) -> String? {

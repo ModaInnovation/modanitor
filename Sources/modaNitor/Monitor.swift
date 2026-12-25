@@ -1,6 +1,66 @@
 import AppKit
 import Foundation
 import ModaAppCore
+import os
+
+final class BundleNameCache: @unchecked Sendable {
+    private struct State {
+        var entries: [String: String?] = [:]
+        var generation: UInt64 = 0
+    }
+
+    private let storage = OSAllocatedUnfairLock<State>(initialState: State())
+    private let notificationCenter: NotificationCenter
+    private let resolve: @Sendable (String) -> String?
+    private var observer: NSObjectProtocol?
+
+    init(
+        notificationCenter: NotificationCenter = .default,
+        resolve: @escaping @Sendable (String) -> String? = { BundleNameCache.defaultResolve($0) }
+    ) {
+        self.notificationCenter = notificationCenter
+        self.resolve = resolve
+        observer = notificationCenter.addObserver(
+            forName: ModaLocale.changedNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.invalidate()
+        }
+    }
+
+    deinit {
+        if let observer {
+            notificationCenter.removeObserver(observer)
+        }
+    }
+
+    func name(for path: String) -> String? {
+        let lookup = storage.withLock { (cached: $0.entries[path], generation: $0.generation) }
+        if let cached = lookup.cached {
+            return cached
+        }
+        let resolved = resolve(path)
+        storage.withLock { state in
+            guard state.generation == lookup.generation else { return }
+            if state.entries.count >= 512 { state.entries.removeAll(keepingCapacity: true) }
+            state.entries[path] = resolved
+        }
+        return resolved
+    }
+
+    func invalidate() {
+        storage.withLock { state in
+            state.generation &+= 1
+            state.entries.removeAll()
+        }
+    }
+
+    static func defaultResolve(_ path: String) -> String? {
+        let name = FileManager.default.displayName(atPath: path)
+        return name.hasSuffix(".app") ? String(name.dropLast(4)) : name
+    }
+}
 
 /// 定时读数，并把结果发布给界面。
 @MainActor
@@ -8,6 +68,8 @@ final class Monitor: ObservableObject {
     nonisolated static let logURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("modaNitor/slowdowns.json")
     nonisolated static let historyURL = logURL.deletingLastPathComponent().appendingPathComponent("history.sqlite")
+    nonisolated static let bundleNameCache = BundleNameCache()
+    nonisolated static let psFallbackInterval: TimeInterval = 30
     private static let dismissedKey = "dismissedFindings"
 
     @Published private(set) var snapshot: Snapshot?
@@ -26,11 +88,45 @@ final class Monitor: ObservableObject {
     private var accumulator = MinuteAccumulator()
     private var powerMinute = 0
     private var previous: RawSample?
+    private var psCache: PSCache?
     private var loop: Task<Void, Never>?
     private var sampling = false
+    private var isSlowdownActive: Bool {
+        log.current != nil || snapshot.flatMap(Diagnosis.slowKind) != nil
+    }
     /// 界面打开时读得勤一些，平时放慢以省电。
     var isWatched = false {
-        didSet { if isWatched != oldValue, loop != nil { start() } }
+        didSet {
+            if !isWatched && !isSlowdownActive { psCache = nil }
+            if isWatched != oldValue, loop != nil { start() }
+        }
+    }
+
+    nonisolated static func shouldRefreshEstimated(
+        isWatched: Bool,
+        isSlowdownActive: Bool,
+        lastRefresh: Date?,
+        now: Date
+    ) -> Bool {
+        guard isWatched || isSlowdownActive else { return false }
+        guard let lastRefresh else { return true }
+        return now.timeIntervalSince(lastRefresh) >= psFallbackInterval
+    }
+
+    nonisolated static func makePSCache(from raw: RawSample, at now: Date) -> PSCache {
+        var readings: [ProcessIdentity: PSCachedReading] = [:]
+        for process in raw.processes.values where process.source == .ps {
+            readings[ProcessIdentity(pid: process.pid, started: process.started)] = PSCachedReading(
+                cpuNanos: process.cpuNanos,
+                memory: process.memory,
+                cores: process.cachedCores
+            )
+        }
+        return PSCache(
+            readings: readings,
+            uptimeNanos: raw.estimatedUptimeNanos ?? raw.uptimeNanos,
+            refreshedAt: now
+        )
     }
 
     init(defaults: UserDefaults, logURL: URL, historyURL: URL) {
@@ -74,14 +170,32 @@ final class Monitor: ObservableObject {
         _ = done.wait(timeout: .now() + 2)
     }
 
-    func tick() async {
+    func tick(now: Date = Date()) async {
         guard !sampling else { return }
         sampling = true
         defer { sampling = false }
         let before = previous
+        let watched = isWatched
+        let slowActive = isSlowdownActive
+        let currentCache = psCache
         let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
-        let (raw, next) = await Task.detached(priority: .utility) { Self.sample(since: before, hot: hot) }.value
+        let (raw, next, refreshedPS) = await Task.detached(priority: .utility) {
+            Self.sample(
+                since: before,
+                hot: hot,
+                isWatched: watched,
+                isSlowdownActive: slowActive,
+                psCache: currentCache,
+                now: now
+            )
+        }.value
         previous = raw
+        let keepCache = isWatched || log.current != nil || Diagnosis.slowKind(next) != nil
+        if keepCache {
+            if refreshedPS { psCache = Self.makePSCache(from: raw, at: now) }
+        } else {
+            psCache = nil
+        }
         guard before != nil else { return }
         snapshot = next
         feedLog(next)
@@ -89,22 +203,48 @@ final class Monitor: ObservableObject {
         onUpdate?()
     }
 
-    private nonisolated static func sample(since previous: RawSample?, hot: Bool) -> (RawSample, Snapshot) {
-        let raw = Sampler.take()
+    nonisolated static func sample(
+        since previous: RawSample?,
+        hot: Bool,
+        isWatched: Bool,
+        isSlowdownActive: Bool,
+        psCache: PSCache?,
+        now: Date,
+        take: (Bool, PSCache?) -> RawSample = { Sampler.take(includeEstimated: $0, psCache: $1) },
+        blockers: () -> [SleepBlocker] = Power.blockers,
+        power: () -> PowerState = Power.state
+    ) -> (RawSample, Snapshot, Bool) {
+        var refreshedPS = shouldRefreshEstimated(
+            isWatched: isWatched,
+            isSlowdownActive: isSlowdownActive,
+            lastRefresh: psCache?.refreshedAt,
+            now: now
+        )
+        let activeCache = (isWatched || isSlowdownActive) ? psCache : nil
+        var raw = take(refreshedPS, activeCache)
+        var busy = Usage.busyFraction(raw, since: previous)
+        if !refreshedPS,
+           Diagnosis.slowKind(pressure: raw.pressure, hot: hot, busy: busy) != nil,
+           shouldRefreshEstimated(isWatched: false, isSlowdownActive: true, lastRefresh: psCache?.refreshedAt, now: now) {
+            refreshedPS = true
+            raw = take(true, psCache)
+            busy = Usage.busyFraction(raw, since: previous)
+        }
         let grouped = Usage.group(raw, since: previous, bundleName: bundleName)
-        return (raw, Snapshot(
+        let snapshot = Snapshot(
             apps: grouped.apps, ownerByPID: grouped.ownerByPID,
-            busy: Usage.busyFraction(raw, since: previous),
+            busy: busy,
             pressure: raw.pressure, swapUsed: raw.swapUsed,
             totalMemory: ProcessInfo.processInfo.physicalMemory,
             coreCount: ProcessInfo.processInfo.processorCount,
-            blockers: Power.blockers(), power: Power.state(), hot: hot
-        ))
+            blockers: blockers(), power: power(), hot: hot,
+            processesByPID: raw.processes
+        )
+        return (raw, snapshot, refreshedPS)
     }
 
     nonisolated static func bundleName(_ path: String) -> String? {
-        let name = FileManager.default.displayName(atPath: path)
-        return name.hasSuffix(".app") ? String(name.dropLast(4)) : name
+        bundleNameCache.name(for: path)
     }
 
     private func feedLog(_ snapshot: Snapshot) {

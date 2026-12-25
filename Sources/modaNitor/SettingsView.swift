@@ -216,7 +216,7 @@ struct UsagePage: View {
                         ModaSettingsDivider()
                         UsageRow(app: app, matches: processes.sorted { byCPU ? $0.cores > $1.cores : $0.memory > $1.memory }, byCPU: byCPU,
                                  share: byCPU ? app.cores / max(sorted.first?.cores ?? 1, 0.01) : Double(app.memory) / Double(max(sorted.first?.memory ?? 1, 1)),
-                                 running: running, controller: controller)
+                                 running: running, processes: snapshot.processesByPID, controller: controller)
                     }
                 }
                 if sorted.count > shortList, !searching {
@@ -260,6 +260,7 @@ private struct UsageRow: View {
     let byCPU: Bool
     let share: Double
     let running: [NSRunningApplication]
+    let processes: [pid_t: ProcessReading]
     @ObservedObject var controller: AppController
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
@@ -292,7 +293,7 @@ private struct UsageRow: View {
             .font(ModaTypography.body.monospacedDigit())
             .frame(minHeight: 40)
             if !matches.isEmpty { VStack(spacing: 0) { ForEach(matches, id: \.name, content: processRow) }.padding(.bottom, 8) }
-            if expanded { detail }
+            if expanded { UsageDetail(app: app, processes: processes, controller: controller) }
         }
     }
 
@@ -334,14 +335,27 @@ private struct UsageRow: View {
                 .accessibilityLabel(tr(Format.chinese("退出 \(app.name)"), "Quit \(app.name)"))
         }
     }
+}
 
-    private var detail: some View {
+private struct UsageDetail: View {
+    private struct ChainKey: Equatable {
+        let appID: String
+        let pid: pid_t
+        let started: UInt64
+    }
+
+    let app: AppUsage
+    let processes: [pid_t: ProcessReading]
+    @ObservedObject var controller: AppController
+    @ViewState private var chain: [String] = []
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(Diagnosis.explanation(app)).foregroundStyle(ModaTheme.quiet).fixedSize(horizontal: false, vertical: true)
-            if app.chain.count > 1 {
+            if chain.count > 1 {
                 HStack(spacing: 6) {
                     Text(tr("启动来源", "Started by")).foregroundStyle(ModaTheme.quiet)
-                    ForEach(Array(app.chain.enumerated()), id: \.offset) { index, name in
+                    ForEach(Array(chain.enumerated()), id: \.offset) { index, name in
                         if index > 0 { Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold)).foregroundStyle(ModaTheme.quiet).accessibilityHidden(true) }
                         Text(verbatim: name).font(ModaTypography.mono).lineLimit(1).truncationMode(.middle)
                     }
@@ -354,6 +368,15 @@ private struct UsageRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ModaTheme.well, in: RoundedRectangle(cornerRadius: ModaRadius.row, style: .continuous))
         .padding(.bottom, 10)
+        .task(id: ChainKey(appID: app.id, pid: app.largest.pid, started: app.largest.started)) {
+            let app = self.app
+            let processes = self.processes
+            let resolved = await Task.detached(priority: .utility) {
+                Usage.chain(for: app, in: processes)
+            }.value
+            guard !Task.isCancelled else { return }
+            chain = resolved
+        }
     }
 }
 
@@ -396,6 +419,7 @@ struct SleepPage: View {
                     .accessibilityLabel(tr("阻止休眠通知", "Sleep alerts"))
             }
         }
+        .onAppear { Task { await controller.notifications.refreshAuthorizationStatus() } }
         NotificationHint(notifications: controller.notifications)
     }
 }
@@ -524,6 +548,14 @@ struct GeneralPage: View {
                 Toggle("", isOn: controller.notifications.binding(for: .slow)).labelsHidden()
                     .accessibilityLabel(tr("变慢通知", "Slowdown alerts"))
             }
+            ModaSettingsDivider()
+            ModaSettingRow(tr("测试通知", "Test notification"),
+                           detail: tr("发送一条测试通知，确认系统通知正常。", "Send a test notification to confirm alerts are delivered.")) {
+                Button(tr("发送测试通知", "Send Test Notification")) {
+                    Task { await controller.notifications.sendTestNotification() }
+                }
+                .buttonStyle(ActionStyle(size: .small))
+            }
             if !monitor.dismissed.isEmpty {
                 ModaSettingsDivider()
                 ModaSettingRow(tr("已忽略 \(monitor.dismissed.count) 项提醒", "\(monitor.dismissed.count) dismissed")) {
@@ -533,7 +565,10 @@ struct GeneralPage: View {
         }
         NotificationHint(notifications: controller.notifications)
         ModaDiagnosticsSection(config: AppController.feedback, center: .shared, extraSectionsProvider: { [] })
-            .onAppear { loginItem.refresh() }
+            .onAppear {
+                loginItem.refresh()
+                Task { await controller.notifications.refreshAuthorizationStatus() }
+            }
     }
 }
 
