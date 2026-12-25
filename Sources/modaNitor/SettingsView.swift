@@ -91,6 +91,49 @@ struct MetricPicker: View {
     }
 }
 
+struct SearchField: View {
+    @Binding var text: String
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").font(.system(size: 11.5, weight: .medium)).foregroundStyle(ModaTheme.textTertiary).accessibilityHidden(true)
+            TextField(tr("搜索应用或进程", "Search apps or processes"), text: $text)
+                .textFieldStyle(.plain)
+                .font(ModaTypography.caption)
+                .focused($focused)
+                .onExitCommand { text = "" }
+            if !text.isEmpty {
+                Button { text = "" } label: {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 11.5)).foregroundStyle(ModaTheme.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tr("清除搜索", "Clear search"))
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(maxWidth: .infinity)
+        .frame(height: 28)
+        .background(ModaTheme.surfaceWell, in: shape)
+        .overlay(shape.strokeBorder(focused ? ModaTheme.selectedBorder : ModaTheme.separator, lineWidth: 0.75))
+        .background {
+            Button("") { focused = true }.keyboardShortcut("f").opacity(0).accessibilityHidden(true)
+        }
+    }
+}
+
+struct NoMatches: View {
+    @Binding var query: String
+    var message: String?
+
+    var body: some View {
+        ModaEmptyState(symbol: "magnifyingglass", title: tr("没有匹配的应用或进程", "No matching apps or processes"), message: message,
+                       actionTitle: tr("清除搜索", "Clear search")) { query = "" }
+            .frame(maxWidth: .infinity)
+    }
+}
+
 struct ShowAllButton: View {
     @Binding var showAll: Bool
     let limit: Int
@@ -153,26 +196,30 @@ struct UsagePage: View {
                 byCPU ? ($0.cores, $0.memory) > ($1.cores, $1.memory) : ($0.memory, $0.cores) > ($1.memory, $1.cores)
             }
             // 从诊断结果点进来的应用即使排在后面也要露出来。
-            let visible = showAll ? sorted : sorted.enumerated().filter { $0.offset < shortList || $0.element.id == controller.expandedApp }.map(\.element)
+            let searching = !controller.query.trimmingCharacters(in: .whitespaces).isEmpty
+            let visible = showAll || searching ? sorted : sorted.enumerated().filter { $0.offset < shortList || $0.element.id == controller.expandedApp }.map(\.element)
+            let matches = visible.compactMap { app in
+                Usage.search(controller.query, name: app.name, id: app.id, processes: app.processes, processName: \.name).map { (app: app, processes: $0) }
+            }
             // 查询运行中的应用较慢，整张表只查一次。
             let running = NSWorkspace.shared.runningApplications
             HStack {
                 MetricPicker(byCPU: $byCPU)
-                Spacer()
-                Text(summary(snapshot)).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
+                SearchField(text: $controller.query)
+                Text(summary(snapshot)).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet).fixedSize()
             }
             ModaSettingsCard {
-                header
+                if matches.isEmpty { NoMatches(query: $controller.query) } else { header }
                 // 全部展开有几百行，只创建看得到的部分。
                 LazyVStack(spacing: 0) {
-                    ForEach(visible) { app in
+                    ForEach(matches, id: \.app.id) { app, processes in
                         ModaSettingsDivider()
-                        UsageRow(app: app, byCPU: byCPU,
+                        UsageRow(app: app, matches: processes.sorted { byCPU ? $0.cores > $1.cores : $0.memory > $1.memory }, byCPU: byCPU,
                                  share: byCPU ? app.cores / max(sorted.first?.cores ?? 1, 0.01) : Double(app.memory) / Double(max(sorted.first?.memory ?? 1, 1)),
                                  running: running, controller: controller)
                     }
                 }
-                if sorted.count > shortList {
+                if sorted.count > shortList, !searching {
                     ModaSettingsDivider()
                     ShowAllButton(showAll: $showAll, limit: shortList, total: sorted.count)
                 }
@@ -208,6 +255,8 @@ struct UsagePage: View {
 
 private struct UsageRow: View {
     let app: AppUsage
+    /// 搜索命中的进程，没有搜索时为空。
+    let matches: [ProcessUsage]
     let byCPU: Bool
     let share: Double
     let running: [NSRunningApplication]
@@ -242,8 +291,25 @@ private struct UsageRow: View {
             }
             .font(ModaTypography.body.monospacedDigit())
             .frame(minHeight: 40)
+            if !matches.isEmpty { VStack(spacing: 0) { ForEach(matches, id: \.name, content: processRow) }.padding(.bottom, 8) }
             if expanded { detail }
         }
+    }
+
+    private func processRow(_ process: ProcessUsage) -> some View {
+        HStack(spacing: 8) {
+            Text(verbatim: process.name).lineLimit(1).truncationMode(.middle).help(process.name)
+                .padding(.leading, 42).frame(maxWidth: .infinity, alignment: .leading)
+            // 和上面一行的数字对齐，让开占用条的位置。
+            Text(Format.memory(process.memory)).padding(.leading, byCPU ? 0 : 56).frame(width: byCPU ? 64 : Column.memory, alignment: .leading)
+            Text(Format.cores(process.cores)).padding(.leading, byCPU ? 56 : 0).frame(width: byCPU ? Column.cpu : 64, alignment: .leading)
+            Text(verbatim: "\(process.count)").frame(width: Column.count, alignment: .leading)
+            Color.clear.frame(width: Column.action, height: 1)
+        }
+        .font(ModaTypography.caption.monospacedDigit())
+        .foregroundStyle(ModaTheme.quiet)
+        .frame(height: 26)
+        .accessibilityElement(children: .combine)
     }
 
     private func value(_ text: String, meter: Bool, width: CGFloat) -> some View {

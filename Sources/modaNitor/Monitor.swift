@@ -148,10 +148,6 @@ final class Monitor: ObservableObject {
         await read { try await $0.apps(since: Date() - range.seconds) }
     }
 
-    func historyProcesses(app: String, _ range: HistoryRange) async -> [HistoryProcess] {
-        await read { try await $0.processes(app: app, since: Date() - range.seconds) }
-    }
-
     func historyPoints(app: String, process: String, _ range: HistoryRange) async -> [HistoryPoint] {
         let since = Date() - range.seconds
         // 第一段可能从范围之前开始，画出来会超出左边界。
