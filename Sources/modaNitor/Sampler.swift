@@ -87,6 +87,7 @@ struct RawSample: Sendable {
     let hostTicks: (busy: UInt64, total: UInt64)
     let pressure: MemoryPressure
     let swapUsed: UInt64
+    let memoryUsed: UInt64
     let estimatedUptimeNanos: UInt64?
 
     init(
@@ -95,6 +96,7 @@ struct RawSample: Sendable {
         hostTicks: (busy: UInt64, total: UInt64),
         pressure: MemoryPressure,
         swapUsed: UInt64,
+        memoryUsed: UInt64 = 0,
         estimatedUptimeNanos: UInt64? = nil
     ) {
         self.uptimeNanos = uptimeNanos
@@ -102,6 +104,7 @@ struct RawSample: Sendable {
         self.hostTicks = hostTicks
         self.pressure = pressure
         self.swapUsed = swapUsed
+        self.memoryUsed = memoryUsed
         self.estimatedUptimeNanos = estimatedUptimeNanos
     }
 }
@@ -153,6 +156,8 @@ enum Sampler {
         return Double(info.numer) / Double(info.denom)
     }()
 
+    private static let pageSize: UInt64 = UInt64(sysctlValue("hw.pagesize") as UInt32? ?? 16384)
+
     static func take(
         includeEstimated: Bool = false,
         psCache: PSCache? = nil
@@ -171,7 +176,8 @@ enum Sampler {
             uptimeNanos: { DispatchTime.now().uptimeNanoseconds },
             hostTicks: hostTicks,
             pressure: MemoryPressure(rawValue: sysctlValue("kern.memorystatus_vm_pressure_level") ?? 1) ?? .normal,
-            swapUsed: (sysctlValue("vm.swapusage") as xsw_usage?)?.xsu_used ?? 0
+            swapUsed: (sysctlValue("vm.swapusage") as xsw_usage?)?.xsu_used ?? 0,
+            memoryUsed: memoryUsed()
         )
         pathCache.prune(keeping: Set(table.map { PathCacheKey(pid: $0.pid, started: $0.started, name: $0.name) }))
         return sample
@@ -190,7 +196,8 @@ enum Sampler {
         uptimeNanos: () -> UInt64,
         hostTicks: () -> (busy: UInt64, total: UInt64),
         pressure: MemoryPressure,
-        swapUsed: UInt64
+        swapUsed: UInt64,
+        memoryUsed: UInt64 = 0
     ) -> RawSample {
         var exact: [pid_t: (cpu: UInt64, memory: UInt64)] = [:]
         var taskFallback: [pid_t: (cpu: UInt64, memory: UInt64)] = [:]
@@ -261,6 +268,7 @@ enum Sampler {
             hostTicks: sampledHostTicks,
             pressure: pressure,
             swapUsed: swapUsed,
+            memoryUsed: memoryUsed,
             estimatedUptimeNanos: sampleEstimatedUptime
         )
     }
@@ -383,6 +391,22 @@ enum Sampler {
         let (user, system, idle, nice) = info.cpu_ticks
         let busy = UInt64(user) + UInt64(system) + UInt64(nice)
         return (busy, busy + UInt64(idle))
+    }
+
+    private static func memoryUsed() -> UInt64 {
+        var info = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.stride / MemoryLayout<integer_t>.stride)
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        let status = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS else { return 0 }
+        let anonymous = info.internal_page_count >= info.purgeable_count
+            ? UInt64(info.internal_page_count - info.purgeable_count) : 0
+        return (anonymous + UInt64(info.wire_count) + UInt64(info.compressor_page_count)) * pageSize
     }
 
     static func sysctlValue<T>(_ name: String) -> T? {

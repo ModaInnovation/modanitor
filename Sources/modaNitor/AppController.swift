@@ -6,6 +6,19 @@ import ModaDiagnostics
 import ModaUpdate
 import SwiftUI
 
+enum MenuBarReadout {
+    static let defaultsKey = "showMenuBarReadout"
+
+    static func title(snapshot: Snapshot?, report: Report?, enabled: Bool) -> String {
+        if report?.slow != nil { return tr("变慢", "Slow") }
+        guard enabled, let snapshot else { return "" }
+        let cpu = PopoverTelemetry.cpuPercent(snapshot)
+        guard snapshot.memoryUsed > 0 else { return "\(cpu)%" }
+        let gb = max(1, Int((Double(snapshot.memoryUsed) / Double(1 << 30)).rounded()))
+        return "\(cpu)% · \(gb)G"
+    }
+}
+
 /// 菜单栏面板需要的动作，避免视图直接依赖控制器。
 struct AppActions {
     let openPage: (Page) -> Void
@@ -33,15 +46,26 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     }
     @Published var expandedApp: String?
     @Published var expandedHistory: String?
+    @Published var showMenuBarReadout: Bool {
+        didSet {
+            guard showMenuBarReadout != oldValue else { return }
+            defaults.set(showMenuBarReadout, forKey: MenuBarReadout.defaultsKey)
+            refresh()
+        }
+    }
     /// 占用和历史共用的搜索词，切换页面后接着用。
     @Published var query = ""
+    private let defaults: UserDefaults
     private var status: NSStatusItem?
     private var popover: NSPopover?
     private var window: ModaSettingsWindow?
     private var windowOpen = false
+    private var terminating = false
 
-    init(monitor: Monitor) {
+    init(monitor: Monitor, defaults: UserDefaults = .standard) {
         self.monitor = monitor
+        self.defaults = defaults
+        self.showMenuBarReadout = defaults.bool(forKey: MenuBarReadout.defaultsKey)
         super.init()
     }
 
@@ -58,6 +82,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.image = Self.menuBarIcon
         item.button?.imagePosition = .imageLeading
+        item.button?.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
         item.button?.target = self
         item.button?.action = #selector(togglePopover(_:))
         status = item
@@ -71,7 +96,27 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         NotificationCenter.default.addObserver(self, selector: #selector(buildMainMenu), name: ModaLocale.changedNotification, object: nil)
     }
 
-    func applicationWillTerminate(_ notification: Notification) { monitor.stop() }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminating else { return .terminateLater }
+        guard let flushTask = monitor.stop() else { return .terminateNow }
+        terminating = true
+        Task { @MainActor in await Self.waitForShutdown(flushTask); sender.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { _ = monitor.stop() }
+
+    static func waitForShutdown(_ task: Task<Void, Never>, timeout: Duration = .seconds(2)) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            var resumed = false, waiter: Task<Void, Never>?, timer: Task<Void, Never>?
+            let finish: @MainActor () -> Void = {
+                guard !resumed else { return }
+                resumed = true; waiter?.cancel(); timer?.cancel(); continuation.resume()
+            }
+            waiter = Task { @MainActor in await task.value; finish() }
+            timer = Task { @MainActor in try? await Task.sleep(for: timeout); finish() }
+        }
+    }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         open(.usage)
@@ -82,7 +127,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         window?.title = page.title
         guard let report = monitor.report else { return }
         let button = status?.button
-        button?.title = report.slow == nil ? "" : tr("变慢", "Slow")
+        button?.title = MenuBarReadout.title(snapshot: monitor.snapshot, report: report, enabled: showMenuBarReadout)
         button?.toolTip = "modaNitor · \(report.title)"
         button?.setAccessibilityLabel("modaNitor, \(report.title)")
         notifications.update(with: report)
@@ -240,6 +285,35 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     private func showStillRunning(_ app: AppUsage) {
         ModaHUD.shared.show(symbol: "exclamationmark.circle",
                             message: tr(Format.chinese("\(app.name) 还没有退出，可能在等你确认"), "\(app.name) hasn’t quit yet. It may be waiting for you"), tone: .warning)
+    }
+
+    func stopChildProcess(_ child: AttributedProcess, in app: AppUsage) {
+        guard DevAttribution.canTerminate(child.process, in: app, ownerByPID: monitor.snapshot?.ownerByPID ?? [:]) else { return }
+        let alert = NSAlert()
+        alert.messageText = tr("停止「\(child.label)」？", "Stop “\(child.label)”?")
+        var lines = ["PID \(child.pid)"]
+        if !child.ports.isEmpty { lines.append(child.ports.map { "localhost:\($0)" }.joined(separator: ", ")) }
+        if let shortCWD = child.shortCWD { lines.append(shortCWD) }
+        lines.append(tr("将发送 SIGTERM 请求正常停止，未保存的内容可能会丢失。", "Sends SIGTERM to stop this process cleanly. Unsaved work may be lost."))
+        alert.informativeText = lines.joined(separator: "\n")
+        alert.addButton(withTitle: tr("停止", "Stop")).hasDestructiveAction = true
+        alert.buttons[0].keyEquivalent = ""
+        alert.addButton(withTitle: tr("取消")).keyEquivalent = "\u{1b}"
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard DevAttribution.terminate(child.process, in: app, ownerByPID: monitor.snapshot?.ownerByPID ?? [:]) else {
+            return ModaHUD.shared.show(symbol: "exclamationmark.circle", message: tr("未能停止 \(child.label)", "Could not stop \(child.label)"), tone: .warning)
+        }
+        Task {
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .milliseconds(500))
+                if !Sampler.isAlive(child.pid, started: child.started) {
+                    ModaHUD.shared.show(symbol: "checkmark.circle", message: tr("已停止 \(child.label)", "Stopped \(child.label)"), tone: .success)
+                    return monitor.start()
+                }
+            }
+            ModaHUD.shared.show(symbol: "exclamationmark.circle", message: tr("\(child.label) 仍在运行", "\(child.label) is still running"), tone: .warning)
+        }
     }
 
     static let menuBarIcon: NSImage = {

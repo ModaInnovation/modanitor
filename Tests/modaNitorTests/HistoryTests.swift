@@ -176,7 +176,7 @@ final class HistoryTests: XCTestCase {
         try await store.savePower(minute + 7, state(nil, plugged: true, 1, 1))
         let points = try await store.power(since: start, step: 5)
         XCTAssertEqual(points, [
-            PowerPoint(date: start, percent: 85, pluggedIn: true, inputWatts: 22.5, loadWatts: 25),
+            PowerPoint(date: start, percent: 85, pluggedIn: true, inputWatts: 45, loadWatts: 30),
             PowerPoint(date: start + 300, percent: 91, pluggedIn: true, inputWatts: nil, loadWatts: nil),
         ])
         try await store.save(minute + HistoryStore.keepMinutes + 2, [key("A"): usage(100)])
@@ -185,6 +185,37 @@ final class HistoryTests: XCTestCase {
         try await store.clear()
         count = try await store.power(since: start, step: 1).count
         XCTAssertEqual(count, 0)
+    }
+
+    func testMixedPowerBucketDoesNotTriggerFalseChargerDraining() async throws {
+        let store = HistoryStore(url: url)
+        func state(_ plugged: Bool, _ input: Double?, _ load: Double?) -> PowerState {
+            PowerState(hasBattery: true, pluggedIn: plugged, percent: 80, inputWatts: input, loadWatts: load)
+        }
+        try await store.savePower(minute, state(false, 0, 20))
+        try await store.savePower(minute + 1, state(true, 45, 30))
+        for offset in 5...8 { try await store.savePower(minute + offset, state(false, 0, 20)) }
+        try await store.savePower(minute + 9, state(true, 60, 25))
+        try await store.savePower(minute + 10, state(false, 0, 70))
+        try await store.savePower(minute + 11, state(true, 45, 30))
+        try await store.savePower(minute + 12, state(true, 45, 30))
+        try await store.savePower(minute + 15, state(true, 30, 48))
+        try await store.savePower(minute + 16, state(true, 30, 48))
+        let points = try await store.power(since: start, step: 5)
+        XCTAssertEqual(points.count, 4)
+        XCTAssertEqual(points[0].pluggedIn, true)
+        XCTAssertEqual(points[0].inputWatts, 45)
+        XCTAssertEqual(points[0].loadWatts, 30)
+        XCTAssertFalse(points[0].isChargerDraining)
+        XCTAssertEqual(points[1].pluggedIn, false)
+        XCTAssertEqual(points[1].inputWatts, 0)
+        XCTAssertEqual(points[1].loadWatts, 20)
+        XCTAssertFalse(points[1].isChargerDraining)
+        XCTAssertEqual(points[2].pluggedIn, true)
+        XCTAssertEqual(points[2].inputWatts, 45)
+        XCTAssertEqual(points[2].loadWatts, 30)
+        XCTAssertFalse(points[2].isChargerDraining)
+        XCTAssertTrue(points[3].isChargerDraining)
     }
 
     func testPluggedSpansMergeAndBreakAtGaps() {

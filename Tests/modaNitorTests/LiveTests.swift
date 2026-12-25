@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import ModaAppCore
 import ModaDesign
 import SwiftUI
@@ -77,6 +78,46 @@ final class LiveTests: XCTestCase {
         controller.page = .sleep
         XCTAssertEqual(settingsWindow.title, Page.sleep.title)
         NSApp.windows.filter { $0 is ModaSettingsWindow }.forEach { $0.close() }
+    }
+
+    func testLibprocReadsOwnWorkingDirectoryAndListeningPort() throws {
+        XCTAssertEqual(DevAttribution.workingDirectory(for: getpid()), FileManager.default.currentDirectoryPath)
+        let fd = socket(AF_INET, SOCK_STREAM, 0); XCTAssertGreaterThanOrEqual(fd, 0); defer { close(fd) }
+        var addr = sockaddr_in(sin_len: UInt8(MemoryLayout<sockaddr_in>.size), sin_family: sa_family_t(AF_INET),
+                               sin_port: 0, sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")), sin_zero: (0, 0, 0, 0, 0, 0, 0, 0))
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        XCTAssertEqual(withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, length) } }, 0)
+        XCTAssertEqual(listen(fd, 1), 0)
+        XCTAssertEqual(withUnsafeMutablePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) } }, 0)
+        let port = UInt16(bigEndian: addr.sin_port); XCTAssertGreaterThan(port, 0)
+        XCTAssertTrue(DevAttribution.listeningPorts(for: getpid()).contains(port))
+    }
+
+    @MainActor func testPopoverHealthyStateRendersLiveMetrics() async throws {
+        let suite = "modaNitorTests.\(UUID().uuidString)", defaults = UserDefaults(suiteName: suite)!
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        let monitor = Monitor(defaults: defaults, logURL: folder.appendingPathComponent("log.json"),
+                              historyURL: folder.appendingPathComponent("history.sqlite"), workspaceNotificationCenter: NotificationCenter()) { _, _, _, _, _ in
+            let raw = sample([process(10, "/Applications/Xcode.app/Contents/MacOS/Xcode", memory: 4 * gigabyte),
+                              process(20, "/Applications/Safari.app/Contents/MacOS/Safari", memory: 2 * gigabyte),
+                              process(30, "/opt/homebrew/bin/node", memory: gigabyte),
+                              process(40, "/opt/homebrew/bin/cargo", memory: gigabyte / 2)], at: 1)
+            let snap = Snapshot(apps: Usage.group(raw, since: nil, arguments: { _ in [] }).apps, ownerByPID: [:], busy: 0.28,
+                                pressure: .normal, swapUsed: gigabyte, totalMemory: 32 * gigabyte, coreCount: 10, blockers: [],
+                                power: PowerState(hasBattery: true, pluggedIn: true, charging: true, percent: 85, loadWatts: 24),
+                                hot: false, memoryUsed: 18 * gigabyte, thermal: .nominal)
+            return (raw, snap, false)
+        }
+        await monitor.tick(); await monitor.tick()
+        XCTAssertNil(monitor.report?.slow); XCTAssertEqual(monitor.report?.findings, [])
+        let actions = AppActions(openPage: { _ in }, openTarget: { _ in }, quit: { _ in })
+        for (lang, dark) in [(ModaLanguage.chinese, false), (.english, true)] {
+            ModaLocale.shared.preference = lang
+            let host = NSHostingView(rootView: PopoverView(monitor: monitor, actions: actions).appLocale())
+            host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            XCTAssertGreaterThanOrEqual(host.fittingSize.width, 340); XCTAssertGreaterThanOrEqual(host.fittingSize.height, 200)
+        }
     }
 
     @MainActor func testPopoverOpensAndCloses() async throws {

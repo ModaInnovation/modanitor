@@ -27,6 +27,20 @@ struct AppUsage: Identifiable, Equatable, Sendable {
     let estimated: Bool
 }
 
+enum ThermalLevel: Int, Equatable, Sendable {
+    case nominal, fair, serious, critical
+
+    init(_ state: ProcessInfo.ThermalState) {
+        switch state {
+        case .nominal: self = .nominal
+        case .fair: self = .fair
+        case .serious: self = .serious
+        case .critical: self = .critical
+        @unknown default: self = .nominal
+        }
+    }
+}
+
 struct Snapshot: Sendable {
     let apps: [AppUsage]
     let ownerByPID: [pid_t: String]
@@ -34,11 +48,13 @@ struct Snapshot: Sendable {
     let busy: Double
     let pressure: MemoryPressure
     let swapUsed: UInt64
+    let memoryUsed: UInt64
     let totalMemory: UInt64
     let coreCount: Int
     let blockers: [SleepBlocker]
     let power: PowerState
     let hot: Bool
+    let thermal: ThermalLevel
     let processesByPID: [pid_t: ProcessReading]
 
     init(
@@ -52,18 +68,22 @@ struct Snapshot: Sendable {
         blockers: [SleepBlocker],
         power: PowerState,
         hot: Bool,
-        processesByPID: [pid_t: ProcessReading] = [:]
+        processesByPID: [pid_t: ProcessReading] = [:],
+        memoryUsed: UInt64 = 0,
+        thermal: ThermalLevel? = nil
     ) {
         self.apps = apps
         self.ownerByPID = ownerByPID
         self.busy = busy
         self.pressure = pressure
         self.swapUsed = swapUsed
+        self.memoryUsed = memoryUsed
         self.totalMemory = totalMemory
         self.coreCount = coreCount
         self.blockers = blockers
         self.power = power
         self.hot = hot
+        self.thermal = thermal ?? (hot ? .serious : .nominal)
         self.processesByPID = processesByPID
     }
 }
