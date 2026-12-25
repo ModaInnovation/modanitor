@@ -40,9 +40,13 @@ enum Diagnosis {
 
     /// 这一刻是否已经影响使用。持续多久才算卡顿由 SlowdownLog 判断。
     static func slowKind(_ snapshot: Snapshot) -> SlowKind? {
-        if snapshot.pressure != .normal { return .memory }
-        if snapshot.hot { return .heat }
-        return snapshot.busy >= 0.9 ? .cpu : nil
+        slowKind(pressure: snapshot.pressure, hot: snapshot.hot, busy: snapshot.busy)
+    }
+
+    static func slowKind(pressure: MemoryPressure, hot: Bool, busy: Double) -> SlowKind? {
+        if pressure != .normal { return .memory }
+        if hot { return .heat }
+        return busy >= 0.9 ? .cpu : nil
     }
 
     static func topApp(_ snapshot: Snapshot, for kind: SlowKind) -> AppUsage? {

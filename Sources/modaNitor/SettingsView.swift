@@ -293,7 +293,7 @@ private struct UsageRow: View {
             .font(ModaTypography.body.monospacedDigit())
             .frame(minHeight: 40)
             if !matches.isEmpty { VStack(spacing: 0) { ForEach(matches, id: \.name, content: processRow) }.padding(.bottom, 8) }
-            if expanded { detail }
+            if expanded { UsageDetail(app: app, processes: processes, controller: controller) }
         }
     }
 
@@ -335,10 +335,22 @@ private struct UsageRow: View {
                 .accessibilityLabel(tr(Format.chinese("退出 \(app.name)"), "Quit \(app.name)"))
         }
     }
+}
 
-    private var detail: some View {
-        let chain = Usage.chain(for: app, in: processes)
-        return VStack(alignment: .leading, spacing: 6) {
+private struct UsageDetail: View {
+    private struct ChainKey: Equatable {
+        let appID: String
+        let pid: pid_t
+        let started: UInt64
+    }
+
+    let app: AppUsage
+    let processes: [pid_t: ProcessReading]
+    @ObservedObject var controller: AppController
+    @ViewState private var chain: [String] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
             Text(Diagnosis.explanation(app)).foregroundStyle(ModaTheme.quiet).fixedSize(horizontal: false, vertical: true)
             if chain.count > 1 {
                 HStack(spacing: 6) {
@@ -356,6 +368,15 @@ private struct UsageRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ModaTheme.well, in: RoundedRectangle(cornerRadius: ModaRadius.row, style: .continuous))
         .padding(.bottom, 10)
+        .task(id: ChainKey(appID: app.id, pid: app.largest.pid, started: app.largest.started)) {
+            let app = self.app
+            let processes = self.processes
+            let resolved = await Task.detached(priority: .utility) {
+                Usage.chain(for: app, in: processes)
+            }.value
+            guard !Task.isCancelled else { return }
+            chain = resolved
+        }
     }
 }
 
@@ -398,8 +419,8 @@ struct SleepPage: View {
                     .accessibilityLabel(tr("阻止休眠通知", "Sleep alerts"))
             }
         }
+        .onAppear { Task { await controller.notifications.refreshAuthorizationStatus() } }
         NotificationHint(notifications: controller.notifications)
-            .onAppear { Task { await controller.notifications.refreshAuthorizationStatus() } }
     }
 }
 

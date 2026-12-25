@@ -4,7 +4,12 @@ import ModaAppCore
 import os
 
 final class BundleNameCache: @unchecked Sendable {
-    private let storage = OSAllocatedUnfairLock<[String: String?]>(initialState: [:])
+    private struct State {
+        var entries: [String: String?] = [:]
+        var generation: UInt64 = 0
+    }
+
+    private let storage = OSAllocatedUnfairLock<State>(initialState: State())
     private let notificationCenter: NotificationCenter
     private let resolve: @Sendable (String) -> String?
     private var observer: NSObjectProtocol?
@@ -31,19 +36,24 @@ final class BundleNameCache: @unchecked Sendable {
     }
 
     func name(for path: String) -> String? {
-        if let cached = storage.withLock({ $0[path] }) {
+        let lookup = storage.withLock { (cached: $0.entries[path], generation: $0.generation) }
+        if let cached = lookup.cached {
             return cached
         }
         let resolved = resolve(path)
-        storage.withLock { cache in
-            if cache.count >= 512 { cache.removeAll(keepingCapacity: true) }
-            cache[path] = resolved
+        storage.withLock { state in
+            guard state.generation == lookup.generation else { return }
+            if state.entries.count >= 512 { state.entries.removeAll(keepingCapacity: true) }
+            state.entries[path] = resolved
         }
         return resolved
     }
 
     func invalidate() {
-        storage.withLock { $0.removeAll() }
+        storage.withLock { state in
+            state.generation &+= 1
+            state.entries.removeAll()
+        }
     }
 
     static func defaultResolve(_ path: String) -> String? {
@@ -62,12 +72,6 @@ final class Monitor: ObservableObject {
     nonisolated static let psFallbackInterval: TimeInterval = 30
     private static let dismissedKey = "dismissedFindings"
 
-    private struct EstimatedCache: Sendable {
-        let readings: [ProcessIdentity: (cpu: UInt64, memory: UInt64)]
-        let uptimeNanos: UInt64
-        let refreshedAt: Date
-    }
-
     @Published private(set) var snapshot: Snapshot?
     @Published private(set) var log: SlowdownLog
     @Published private(set) var maximumCapacity: String?
@@ -84,24 +88,45 @@ final class Monitor: ObservableObject {
     private var accumulator = MinuteAccumulator()
     private var powerMinute = 0
     private var previous: RawSample?
-    private var estimatedCache: EstimatedCache?
+    private var psCache: PSCache?
     private var loop: Task<Void, Never>?
     private var sampling = false
+    private var isSlowdownActive: Bool {
+        log.current != nil || snapshot.flatMap(Diagnosis.slowKind) != nil
+    }
     /// 界面打开时读得勤一些，平时放慢以省电。
     var isWatched = false {
-        didSet { if isWatched != oldValue, loop != nil { start() } }
-    }
-    var isWindowOpen = false {
         didSet {
-            if !isWindowOpen { estimatedCache = nil }
-            if isWindowOpen != oldValue, isWindowOpen, loop != nil { start() }
+            if !isWatched && !isSlowdownActive { psCache = nil }
+            if isWatched != oldValue, loop != nil { start() }
         }
     }
 
-    nonisolated static func shouldRefreshEstimated(isWindowOpen: Bool, lastRefresh: Date?, now: Date) -> Bool {
-        guard isWindowOpen else { return false }
+    nonisolated static func shouldRefreshEstimated(
+        isWatched: Bool,
+        isSlowdownActive: Bool,
+        lastRefresh: Date?,
+        now: Date
+    ) -> Bool {
+        guard isWatched || isSlowdownActive else { return false }
         guard let lastRefresh else { return true }
         return now.timeIntervalSince(lastRefresh) >= psFallbackInterval
+    }
+
+    nonisolated static func makePSCache(from raw: RawSample, at now: Date) -> PSCache {
+        var readings: [ProcessIdentity: PSCachedReading] = [:]
+        for process in raw.processes.values where process.source == .ps {
+            readings[ProcessIdentity(pid: process.pid, started: process.started)] = PSCachedReading(
+                cpuNanos: process.cpuNanos,
+                memory: process.memory,
+                cores: process.cachedCores
+            )
+        }
+        return PSCache(
+            readings: readings,
+            uptimeNanos: raw.estimatedUptimeNanos ?? raw.uptimeNanos,
+            refreshedAt: now
+        )
     }
 
     init(defaults: UserDefaults, logURL: URL, historyURL: URL) {
@@ -150,36 +175,26 @@ final class Monitor: ObservableObject {
         sampling = true
         defer { sampling = false }
         let before = previous
-        let windowOpen = isWindowOpen
-        let cached = windowOpen ? estimatedCache : nil
-        let includeEstimated = Self.shouldRefreshEstimated(isWindowOpen: windowOpen, lastRefresh: cached?.refreshedAt, now: now)
-        let cachedEstimated = includeEstimated ? [:] : (cached?.readings ?? [:])
-        let cachedEstimatedUptime = includeEstimated ? nil : cached?.uptimeNanos
+        let watched = isWatched
+        let slowActive = isSlowdownActive
+        let currentCache = psCache
         let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
-        let (raw, next) = await Task.detached(priority: .utility) {
+        let (raw, next, refreshedPS) = await Task.detached(priority: .utility) {
             Self.sample(
                 since: before,
                 hot: hot,
-                includeEstimated: includeEstimated,
-                cachedEstimated: cachedEstimated,
-                cachedEstimatedUptimeNanos: cachedEstimatedUptime
+                isWatched: watched,
+                isSlowdownActive: slowActive,
+                psCache: currentCache,
+                now: now
             )
         }.value
         previous = raw
-        if windowOpen && isWindowOpen {
-            if includeEstimated {
-                var readings: [ProcessIdentity: (cpu: UInt64, memory: UInt64)] = [:]
-                for process in raw.processes.values where process.estimated {
-                    readings[ProcessIdentity(pid: process.pid, started: process.started)] = (process.cpuNanos, process.memory)
-                }
-                estimatedCache = EstimatedCache(
-                    readings: readings,
-                    uptimeNanos: raw.estimatedUptimeNanos ?? raw.uptimeNanos,
-                    refreshedAt: now
-                )
-            }
+        let keepCache = isWatched || log.current != nil || Diagnosis.slowKind(next) != nil
+        if keepCache {
+            if refreshedPS { psCache = Self.makePSCache(from: raw, at: now) }
         } else {
-            estimatedCache = nil
+            psCache = nil
         }
         guard before != nil else { return }
         snapshot = next
@@ -188,28 +203,44 @@ final class Monitor: ObservableObject {
         onUpdate?()
     }
 
-    private nonisolated static func sample(
+    nonisolated static func sample(
         since previous: RawSample?,
         hot: Bool,
-        includeEstimated: Bool,
-        cachedEstimated: [ProcessIdentity: (cpu: UInt64, memory: UInt64)],
-        cachedEstimatedUptimeNanos: UInt64?
-    ) -> (RawSample, Snapshot) {
-        let raw = Sampler.take(
-            includeEstimated: includeEstimated,
-            cachedEstimated: cachedEstimated,
-            cachedEstimatedUptimeNanos: cachedEstimatedUptimeNanos
+        isWatched: Bool,
+        isSlowdownActive: Bool,
+        psCache: PSCache?,
+        now: Date,
+        take: (Bool, PSCache?) -> RawSample = { Sampler.take(includeEstimated: $0, psCache: $1) },
+        blockers: () -> [SleepBlocker] = Power.blockers,
+        power: () -> PowerState = Power.state
+    ) -> (RawSample, Snapshot, Bool) {
+        var refreshedPS = shouldRefreshEstimated(
+            isWatched: isWatched,
+            isSlowdownActive: isSlowdownActive,
+            lastRefresh: psCache?.refreshedAt,
+            now: now
         )
+        let activeCache = (isWatched || isSlowdownActive) ? psCache : nil
+        var raw = take(refreshedPS, activeCache)
+        var busy = Usage.busyFraction(raw, since: previous)
+        if !refreshedPS,
+           Diagnosis.slowKind(pressure: raw.pressure, hot: hot, busy: busy) != nil,
+           shouldRefreshEstimated(isWatched: false, isSlowdownActive: true, lastRefresh: psCache?.refreshedAt, now: now) {
+            refreshedPS = true
+            raw = take(true, psCache)
+            busy = Usage.busyFraction(raw, since: previous)
+        }
         let grouped = Usage.group(raw, since: previous, bundleName: bundleName)
-        return (raw, Snapshot(
+        let snapshot = Snapshot(
             apps: grouped.apps, ownerByPID: grouped.ownerByPID,
-            busy: Usage.busyFraction(raw, since: previous),
+            busy: busy,
             pressure: raw.pressure, swapUsed: raw.swapUsed,
             totalMemory: ProcessInfo.processInfo.physicalMemory,
             coreCount: ProcessInfo.processInfo.processorCount,
-            blockers: Power.blockers(), power: Power.state(), hot: hot,
+            blockers: blockers(), power: power(), hot: hot,
             processesByPID: raw.processes
-        ))
+        )
+        return (raw, snapshot, refreshedPS)
     }
 
     nonisolated static func bundleName(_ path: String) -> String? {

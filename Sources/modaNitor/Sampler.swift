@@ -7,6 +7,28 @@ struct ProcessIdentity: Hashable, Sendable {
     let started: UInt64
 }
 
+struct PathCacheKey: Hashable, Sendable {
+    let pid: pid_t
+    let started: UInt64
+    let name: String
+}
+
+enum ReadingSource: Equatable, Sendable {
+    case exact, taskInfo, ps
+}
+
+struct PSCachedReading: Equatable, Sendable {
+    let cpuNanos: UInt64
+    let memory: UInt64
+    let cores: Double?
+}
+
+struct PSCache: Equatable, Sendable {
+    let readings: [ProcessIdentity: PSCachedReading]
+    let uptimeNanos: UInt64
+    let refreshedAt: Date
+}
+
 struct ProcessTableEntry: Equatable, Sendable {
     let pid: pid_t
     let ppid: pid_t
@@ -27,8 +49,35 @@ struct ProcessReading: Equatable, Sendable {
     let responsible: pid_t
     let cpuNanos: UInt64
     let memory: UInt64
+    let source: ReadingSource
+    let cachedCores: Double?
     /// 其他用户的进程读不到精确占用，用系统回退或 ps 的常驻内存估计。
-    let estimated: Bool
+    var estimated: Bool { source != .exact }
+
+    init(
+        pid: pid_t,
+        ppid: pid_t,
+        uid: uid_t,
+        started: UInt64,
+        path: String,
+        responsible: pid_t,
+        cpuNanos: UInt64,
+        memory: UInt64,
+        estimated: Bool = false,
+        source: ReadingSource? = nil,
+        cachedCores: Double? = nil
+    ) {
+        self.pid = pid
+        self.ppid = ppid
+        self.uid = uid
+        self.started = started
+        self.path = path
+        self.responsible = responsible
+        self.cpuNanos = cpuNanos
+        self.memory = memory
+        self.source = source ?? (estimated ? .ps : .exact)
+        self.cachedCores = cachedCores
+    }
 }
 
 struct RawSample: Sendable {
@@ -63,23 +112,23 @@ enum MemoryPressure: Int32, Sendable {
 
 enum Sampler {
     final class PathCache: @unchecked Sendable {
-        private let storage = OSAllocatedUnfairLock<[ProcessIdentity: String?]>(initialState: [:])
+        private let storage = OSAllocatedUnfairLock<[PathCacheKey: String?]>(initialState: [:])
 
         var count: Int {
             storage.withLock(\.count)
         }
 
-        func path(for pid: pid_t, started: UInt64, resolve: (pid_t) -> String?) -> String? {
-            let identity = ProcessIdentity(pid: pid, started: started)
-            if let cached = storage.withLock({ $0[identity] }) {
+        func path(for pid: pid_t, started: UInt64, name: String, resolve: (pid_t) -> String?) -> String? {
+            let key = PathCacheKey(pid: pid, started: started, name: name)
+            if let cached = storage.withLock({ $0[key] }) {
                 return cached
             }
             let resolved = resolve(pid)
-            storage.withLock { $0[identity] = resolved }
+            storage.withLock { $0[key] = resolved }
             return resolved
         }
 
-        func prune(keeping alive: Set<ProcessIdentity>) {
+        func prune(keeping alive: Set<PathCacheKey>) {
             storage.withLock { cache in
                 cache = cache.filter { alive.contains($0.key) }
             }
@@ -106,43 +155,40 @@ enum Sampler {
 
     static func take(
         includeEstimated: Bool = false,
-        cachedEstimated: [ProcessIdentity: (cpu: UInt64, memory: UInt64)] = [:],
-        cachedEstimatedUptimeNanos: UInt64? = nil
+        psCache: PSCache? = nil
     ) -> RawSample {
         let table = processTable()
         let sample = take(
             includeEstimated: includeEstimated,
-            cachedEstimated: cachedEstimated,
-            cachedEstimatedUptimeNanos: cachedEstimatedUptimeNanos,
+            psCache: psCache,
             myUID: getuid(),
             table: table,
             exactUsage: exactUsage,
             taskInfoUsage: taskInfoUsage,
             estimatedUsage: estimatedUsage,
-            executablePath: { executablePath($0, started: $1) },
+            executablePath: { executablePath($0, started: $1, name: $2) },
             responsible: { responsiblePID?($0) ?? $0 },
-            uptimeNanos: DispatchTime.now().uptimeNanoseconds,
-            hostTicks: hostTicks(),
+            uptimeNanos: { DispatchTime.now().uptimeNanoseconds },
+            hostTicks: hostTicks,
             pressure: MemoryPressure(rawValue: sysctlValue("kern.memorystatus_vm_pressure_level") ?? 1) ?? .normal,
             swapUsed: (sysctlValue("vm.swapusage") as xsw_usage?)?.xsu_used ?? 0
         )
-        pathCache.prune(keeping: Set(table.map { ProcessIdentity(pid: $0.pid, started: $0.started) }))
+        pathCache.prune(keeping: Set(table.map { PathCacheKey(pid: $0.pid, started: $0.started, name: $0.name) }))
         return sample
     }
 
     static func take(
         includeEstimated: Bool = false,
-        cachedEstimated: [ProcessIdentity: (cpu: UInt64, memory: UInt64)] = [:],
-        cachedEstimatedUptimeNanos: UInt64? = nil,
+        psCache: PSCache? = nil,
         myUID: uid_t,
         table: [ProcessTableEntry],
         exactUsage: (pid_t) -> (cpu: UInt64, memory: UInt64)?,
         taskInfoUsage: (pid_t) -> (cpu: UInt64, memory: UInt64)?,
         estimatedUsage: () -> [pid_t: (cpu: UInt64, memory: UInt64)],
-        executablePath: (pid_t, UInt64) -> String?,
+        executablePath: (pid_t, UInt64, String) -> String?,
         responsible: (pid_t) -> pid_t,
-        uptimeNanos: UInt64,
-        hostTicks: (busy: UInt64, total: UInt64),
+        uptimeNanos: () -> UInt64,
+        hostTicks: () -> (busy: UInt64, total: UInt64),
         pressure: MemoryPressure,
         swapUsed: UInt64
     ) -> RawSample {
@@ -162,47 +208,57 @@ enum Sampler {
                 needsEstimate = true
             }
         }
-        let psFallback = (includeEstimated && needsEstimate) ? estimatedUsage() : [:]
+        let ranPS = includeEstimated && needsEstimate
+        let psFallback = ranPS ? estimatedUsage() : [:]
+        let sampledUptime = uptimeNanos()
+        let sampledHostTicks = hostTicks()
         var processes: [pid_t: ProcessReading] = [:]
         for entry in table {
             let identity = ProcessIdentity(pid: entry.pid, started: entry.started)
             let reading: (cpu: UInt64, memory: UInt64)
-            let isEstimated: Bool
+            let source: ReadingSource
+            let cachedCores: Double?
             if let value = exact[entry.pid] {
                 reading = value
-                isEstimated = false
+                source = .exact
+                cachedCores = nil
             } else if let value = taskFallback[entry.pid] {
                 reading = value
-                isEstimated = true
+                source = .taskInfo
+                cachedCores = nil
             } else if let value = psFallback[entry.pid] {
                 reading = value
-                isEstimated = true
-            } else if let value = cachedEstimated[identity] {
-                reading = value
-                isEstimated = true
+                source = .ps
+                if let prev = psCache?.readings[identity],
+                   let prevUptime = psCache?.uptimeNanos,
+                   sampledUptime > prevUptime {
+                    cachedCores = value.cpu > prev.cpuNanos
+                        ? Double(value.cpu - prev.cpuNanos) / Double(sampledUptime - prevUptime)
+                        : 0
+                } else {
+                    cachedCores = nil
+                }
+            } else if !ranPS, let cached = psCache?.readings[identity] {
+                reading = (cached.cpuNanos, cached.memory)
+                source = .ps
+                cachedCores = cached.cores
             } else {
                 continue
             }
             let owner = responsible(entry.pid)
             processes[entry.pid] = ProcessReading(
                 pid: entry.pid, ppid: entry.ppid, uid: entry.uid, started: entry.started,
-                path: executablePath(entry.pid, entry.started) ?? entry.name,
+                path: executablePath(entry.pid, entry.started, entry.name) ?? entry.name,
                 responsible: owner > 0 ? owner : entry.pid,
-                cpuNanos: reading.cpu, memory: reading.memory, estimated: isEstimated
+                cpuNanos: reading.cpu, memory: reading.memory,
+                source: source, cachedCores: cachedCores
             )
         }
-        let sampleEstimatedUptime: UInt64?
-        if includeEstimated && needsEstimate {
-            sampleEstimatedUptime = uptimeNanos
-        } else if !cachedEstimated.isEmpty {
-            sampleEstimatedUptime = cachedEstimatedUptimeNanos
-        } else {
-            sampleEstimatedUptime = nil
-        }
+        let sampleEstimatedUptime = ranPS ? sampledUptime : psCache?.uptimeNanos
         return RawSample(
-            uptimeNanos: uptimeNanos,
+            uptimeNanos: sampledUptime,
             processes: processes,
-            hostTicks: hostTicks,
+            hostTicks: sampledHostTicks,
             pressure: pressure,
             swapUsed: swapUsed,
             estimatedUptimeNanos: sampleEstimatedUptime
@@ -290,8 +346,8 @@ enum Sampler {
         return result
     }
 
-    static func executablePath(_ pid: pid_t, started: UInt64) -> String? {
-        pathCache.path(for: pid, started: started, resolve: executablePath)
+    static func executablePath(_ pid: pid_t, started: UInt64, name: String) -> String? {
+        pathCache.path(for: pid, started: started, name: name, resolve: executablePath)
     }
 
     static func executablePath(_ pid: pid_t) -> String? {

@@ -130,18 +130,23 @@ enum Usage {
         let elapsed = previous.map { current.uptimeNanos > $0.uptimeNanos ? Double(current.uptimeNanos - $0.uptimeNanos) : 0 } ?? 0
 
         func cores(_ process: ProcessReading) -> Double {
-            guard let before = previous?.processes[process.pid], before.started == process.started,
-                  before.estimated == process.estimated, process.cpuNanos > before.cpuNanos else { return 0 }
-            let delta: Double
-            if process.estimated,
-               let currentEst = current.estimatedUptimeNanos,
-               let previousEst = previous?.estimatedUptimeNanos {
-                delta = currentEst > previousEst ? Double(currentEst - previousEst) : 0
-            } else {
-                delta = elapsed
+            if process.source == .ps {
+                if let steady = process.cachedCores { return steady }
+                guard let before = previous?.processes[process.pid],
+                      before.started == process.started,
+                      before.source == .ps,
+                      process.cpuNanos > before.cpuNanos else { return 0 }
+                let currentEst = current.estimatedUptimeNanos ?? current.uptimeNanos
+                let previousEst = previous?.estimatedUptimeNanos ?? previous?.uptimeNanos ?? 0
+                let delta = currentEst > previousEst ? Double(currentEst - previousEst) : 0
+                return delta > 0 ? Double(process.cpuNanos - before.cpuNanos) / delta : 0
             }
-            guard delta > 0 else { return 0 }
-            return Double(process.cpuNanos - before.cpuNanos) / delta
+            guard elapsed > 0,
+                  let before = previous?.processes[process.pid],
+                  before.started == process.started,
+                  before.source == process.source,
+                  process.cpuNanos > before.cpuNanos else { return 0 }
+            return Double(process.cpuNanos - before.cpuNanos) / elapsed
         }
 
         var members: [String: [ProcessReading]] = [:]

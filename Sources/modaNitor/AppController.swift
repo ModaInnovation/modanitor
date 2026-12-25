@@ -113,10 +113,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         updateWatching()
     }
 
-    private func updateWatching() {
-        monitor.isWatched = popover != nil || windowOpen
-        monitor.isWindowOpen = windowOpen
-    }
+    private func updateWatching() { monitor.isWatched = popover != nil || windowOpen }
 
     // MARK: - 主窗口
 

@@ -155,6 +155,7 @@ final class Notifications: NSObject, ObservableObject, UNUserNotificationCenterD
             diagnostics.recordError(error, category: "notifications", event: "authorization_failed")
             guard toggleGeneration[kind] == generation else { return }
             await refreshAuthorizationStatus()
+            guard toggleGeneration[kind] == generation else { return }
             store(kind, false)
         }
     }
