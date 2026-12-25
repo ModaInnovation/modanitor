@@ -28,7 +28,9 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     let monitor: Monitor
     let notifications = Notifications()
     let loginItem = LoginItemController()
-    @Published var page: Page = .usage
+    @Published var page: Page = .usage {
+        didSet { window?.title = page.title }
+    }
     @Published var expandedApp: String?
     @Published var expandedHistory: String?
     /// 占用和历史共用的搜索词，切换页面后接着用。
@@ -47,6 +49,8 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         guard AppLaunch.current().claimInstance(onReopenFailure: {
             DiagnosticCenter.shared.recordError($0, category: "launch", event: "reopen_failed")
         }) else { exit(0) }
+        notifications.onOpenPage = { [weak self] in self?.open($0) }
+        notifications.start()
         ModaAppearancePreference.shared.applyToApplication()
         UpdateCenter.shared.onEvent = DiagnosticCenter.shared.updateEventHandler()
         UpdateCenter.shared.start()
@@ -75,12 +79,12 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     }
 
     @objc private func refresh() {
+        window?.title = page.title
         guard let report = monitor.report else { return }
         let button = status?.button
         button?.title = report.slow == nil ? "" : tr("变慢", "Slow")
         button?.toolTip = "modaNitor · \(report.title)"
         button?.setAccessibilityLabel("modaNitor, \(report.title)")
-        window?.title = page.title
         notifications.update(with: report)
     }
 
@@ -109,7 +113,10 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         updateWatching()
     }
 
-    private func updateWatching() { monitor.isWatched = popover != nil || windowOpen }
+    private func updateWatching() {
+        monitor.isWatched = popover != nil || windowOpen
+        monitor.isWindowOpen = windowOpen
+    }
 
     // MARK: - 主窗口
 
@@ -135,7 +142,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         self.page = page
         if window == nil {
             window = ModaSettingsWindow(
-                title: "modaNitor",
+                title: page.title,
                 tabCount: Page.allCases.count,
                 onSelectTabIndex: { [weak self] in self?.page = Page.allCases[$0] },
                 onWillClose: { [weak self] in
@@ -147,6 +154,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
                 SettingsView(controller: self, monitor: monitor).appLocale().modaAppearance()
             }
         }
+        window?.title = page.title
         windowOpen = true
         updateWatching()
         window?.present()

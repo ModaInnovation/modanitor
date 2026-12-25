@@ -332,7 +332,7 @@ struct HistoryChart: View {
                 }
             }
             .chartYScale(domain: 0...max((points.map(value).max() ?? 0) * 1.15, 0.1))
-            .historyAxes(range, end: end, unit: { byCPU ? tr("\($0.formatted()) 核", $0.formatted()) : "\($0.formatted()) GB" }) { date in
+            .historyAxes(range, end: end, unit: { byCPU ? tr("\($0.formatted()) 核", "\($0.formatted()) c") : "\($0.formatted()) GB" }) { date in
                 hovered = date.flatMap { Self.nearest(to: $0, in: points, within: Double(range.step) * 60 * 2) }
             }
             .frame(height: 132)

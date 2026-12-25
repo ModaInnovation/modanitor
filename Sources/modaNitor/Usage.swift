@@ -25,8 +25,6 @@ struct AppUsage: Identifiable, Equatable, Sendable {
     let processes: [ProcessUsage]
     let isSystem: Bool
     let estimated: Bool
-    /// 启动来源，从最早的上级到占用最多的进程。
-    let chain: [String]
 }
 
 struct Snapshot: Sendable {
@@ -41,6 +39,33 @@ struct Snapshot: Sendable {
     let blockers: [SleepBlocker]
     let power: PowerState
     let hot: Bool
+    let processesByPID: [pid_t: ProcessReading]
+
+    init(
+        apps: [AppUsage],
+        ownerByPID: [pid_t: String],
+        busy: Double,
+        pressure: MemoryPressure,
+        swapUsed: UInt64,
+        totalMemory: UInt64,
+        coreCount: Int,
+        blockers: [SleepBlocker],
+        power: PowerState,
+        hot: Bool,
+        processesByPID: [pid_t: ProcessReading] = [:]
+    ) {
+        self.apps = apps
+        self.ownerByPID = ownerByPID
+        self.busy = busy
+        self.pressure = pressure
+        self.swapUsed = swapUsed
+        self.totalMemory = totalMemory
+        self.coreCount = coreCount
+        self.blockers = blockers
+        self.power = power
+        self.hot = hot
+        self.processesByPID = processesByPID
+    }
 }
 
 enum Usage {
@@ -81,12 +106,17 @@ enum Usage {
         return name == vmExecutable ? "VirtualMachine" : name
     }
 
-    /// 解释器执行的脚本显示脚本名。
-    static func displayName(path: String, arguments: [String]) -> String {
+    static func isInterpreter(_ path: String) -> Bool {
         let name = baseName(path)
         let interpreters = ["bash", "zsh", "sh", "node", "bun", "ruby", "perl"]
-        guard interpreters.contains(name) || name.lowercased().hasPrefix("python") else { return name }
-        guard let script = arguments.dropFirst().first(where: { !$0.hasPrefix("-") }), script.contains("/") || script.contains(".") else { return name }
+        return interpreters.contains(name) || name.lowercased().hasPrefix("python")
+    }
+
+    /// 解释器执行的脚本显示脚本名。
+    static func displayName(path: String, arguments: @autoclosure () -> [String]) -> String {
+        let name = baseName(path)
+        guard isInterpreter(path) else { return name }
+        guard let script = arguments().dropFirst().first(where: { !$0.hasPrefix("-") }), script.contains("/") || script.contains(".") else { return name }
         return baseName(script)
     }
 
@@ -100,9 +130,18 @@ enum Usage {
         let elapsed = previous.map { current.uptimeNanos > $0.uptimeNanos ? Double(current.uptimeNanos - $0.uptimeNanos) : 0 } ?? 0
 
         func cores(_ process: ProcessReading) -> Double {
-            guard elapsed > 0, let before = previous?.processes[process.pid], before.started == process.started,
+            guard let before = previous?.processes[process.pid], before.started == process.started,
                   before.estimated == process.estimated, process.cpuNanos > before.cpuNanos else { return 0 }
-            return Double(process.cpuNanos - before.cpuNanos) / elapsed
+            let delta: Double
+            if process.estimated,
+               let currentEst = current.estimatedUptimeNanos,
+               let previousEst = previous?.estimatedUptimeNanos {
+                delta = currentEst > previousEst ? Double(currentEst - previousEst) : 0
+            } else {
+                delta = elapsed
+            }
+            guard delta > 0 else { return 0 }
+            return Double(process.cpuNanos - before.cpuNanos) / delta
         }
 
         var members: [String: [ProcessReading]] = [:]
@@ -135,11 +174,18 @@ enum Usage {
                     ProcessUsage(name: name, count: same.count, memory: same.reduce(0) { $0 + $1.memory }, cores: same.reduce(0) { $0 + cores($1) })
                 },
                 isSystem: isSystemPath(key),
-                estimated: list.contains(where: \.estimated),
-                chain: chain(from: processes[largest.responsible] ?? largest, to: largest, in: processes, arguments: arguments)
+                estimated: list.contains(where: \.estimated)
             )
         }
         return (apps, owners)
+    }
+
+    static func chain(
+        for app: AppUsage,
+        in processes: [pid_t: ProcessReading],
+        arguments: (pid_t) -> [String] = Sampler.arguments
+    ) -> [String] {
+        chain(from: processes[app.largest.responsible] ?? app.largest, to: app.largest, in: processes, arguments: arguments)
     }
 
     static func chain(

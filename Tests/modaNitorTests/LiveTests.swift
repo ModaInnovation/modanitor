@@ -24,8 +24,11 @@ final class LiveTests: XCTestCase {
         XCTAssertGreaterThan(cores, 0.4)
         XCTAssertLessThan(cores, 2)
         XCTAssertFalse(Sampler.arguments(getpid()).isEmpty)
-        // launchd 属于 root，只能走估计值。
-        XCTAssertEqual(second.processes[1]?.estimated, true)
+        if getuid() != 0 {
+            XCTAssertNil(second.processes[1])
+            let withEstimated = Sampler.take(includeEstimated: true)
+            XCTAssertEqual(withEstimated.processes[1]?.estimated, true)
+        }
         XCTAssertEqual(Usage.group(second, since: first).apps.reduce(0) { $0 + $1.count }, second.processes.count)
     }
 
@@ -69,6 +72,10 @@ final class LiveTests: XCTestCase {
         let power = try XCTUnwrap(menus[2].items.firstIndex { $0.representedObject as? Page == .power })
         menus[2].performActionForItem(at: power)
         XCTAssertEqual(controller.page, .power)
+        let settingsWindow = try XCTUnwrap(NSApp.windows.first { $0 is ModaSettingsWindow })
+        XCTAssertEqual(settingsWindow.title, Page.power.title)
+        controller.page = .sleep
+        XCTAssertEqual(settingsWindow.title, Page.sleep.title)
         NSApp.windows.filter { $0 is ModaSettingsWindow }.forEach { $0.close() }
     }
 
@@ -113,7 +120,7 @@ final class LiveTests: XCTestCase {
         let snapshot = try XCTUnwrap(monitor.snapshot)
         print("busy", snapshot.busy, "pressure", snapshot.pressure, "power", snapshot.power)
         for app in snapshot.apps.sorted(by: { $0.memory > $1.memory }).prefix(14) {
-            print(app.name, Format.memory(app.memory), Format.cores(app.cores), app.count, app.chain, app.isSystem ? "system" : "", Quitter.target(for: app) == nil ? "" : "quittable")
+            print(app.name, Format.memory(app.memory), Format.cores(app.cores), app.count, Usage.chain(for: app, in: snapshot.processesByPID), app.isSystem ? "system" : "", Quitter.target(for: app) == nil ? "" : "quittable")
         }
         print(monitor.report as Any)
         let controller = AppController(monitor: monitor)

@@ -31,7 +31,8 @@ struct SlowdownLog: Sendable {
     /// 返回 true 表示记录有变化，需要保存。
     mutating func feed(_ kind: SlowKind?, usage: [String: Double], at now: Date) -> Bool {
         // 两次读数隔得太久说明 Mac 睡过或应用停过，中间发生了什么并不知道，不能连成一段。
-        if let lastFeed, now.timeIntervalSince(lastFeed) > 60 || now < lastFeed { _ = finish(); pending = nil }
+        var closed = false
+        if let lastFeed, now.timeIntervalSince(lastFeed) > 60 || now < lastFeed { closed = finish(); pending = nil }
         lastFeed = now
 
         if let kind {
@@ -41,17 +42,17 @@ struct SlowdownLog: Sendable {
                 let cause = leader
                 current?.end = now
                 current?.cause = cause
-                return false
+                return closed
             }
             if pending?.kind != kind { pending = (kind, now); totals = usage }
             if let pending, now.timeIntervalSince(pending.since) >= Self.enterAfter {
                 current = Slowdown(start: pending.since, end: now, kind: kind, cause: leader)
             }
-            return false
+            return closed
         }
-        if current == nil { pending = nil; totals = [:]; return false }
-        guard let lastSlow, now.timeIntervalSince(lastSlow) >= Self.leaveAfter else { return false }
-        return finish()
+        if current == nil { pending = nil; totals = [:]; return closed }
+        guard let lastSlow, now.timeIntervalSince(lastSlow) >= Self.leaveAfter else { return closed }
+        return finish() || closed
     }
 
     /// 结束正在进行的一条。退出应用前也要调用，否则会丢。
