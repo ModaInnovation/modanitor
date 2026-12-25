@@ -44,6 +44,12 @@ struct PowerPoint: TimelinePoint, Equatable, Identifiable, Sendable {
 
     var id: Date { date }
 
+    /// 插着电但输入功率低于整机用电（留 1W 测量误差）。
+    var isChargerDraining: Bool {
+        guard pluggedIn, let inputWatts, let loadWatts else { return false }
+        return loadWatts - inputWatts > 1
+    }
+
     /// 连续插着电的时段。每个点代表从它开始的 step 分钟。
     static func pluggedSpans(_ points: [PowerPoint], step: Int) -> [ClosedRange<Date>] {
         var spans: [(segment: Int, range: ClosedRange<Date>)] = []
@@ -264,12 +270,23 @@ actor HistoryStore {
 
     func power(since: Date, step: Int) throws -> [PowerPoint] {
         try open()
+        // 混合了插电与未插电的时段分别求平均，避免未插电的 0W 拉低充电器供电而误报掉电。
         let points = try query("""
-            SELECT minute / ?1 * ?1 AS bucket, AVG(percent), MAX(plugged), AVG(input), AVG(load)
+            SELECT minute / ?1 * ?1 AS bucket, AVG(percent), SUM(plugged), COUNT(*),
+                   AVG(CASE WHEN plugged = 1 THEN input END), AVG(CASE WHEN plugged = 1 THEN load END),
+                   AVG(CASE WHEN plugged = 0 THEN input END), AVG(CASE WHEN plugged = 0 THEN load END)
             FROM power WHERE minute >= ?2 GROUP BY bucket ORDER BY bucket
             """, [.int(Int64(step)), .int(Self.minute(since))]) {
-            PowerPoint(date: Date(timeIntervalSince1970: Double(sqlite3_column_int64($0, 0)) * 60), percent: sqlite3_column_double($0, 1),
-                       pluggedIn: sqlite3_column_int64($0, 2) == 1, inputWatts: Self.watts($0, 3), loadWatts: Self.watts($0, 4))
+            let pluggedIn = sqlite3_column_int64($0, 2) * 2 >= sqlite3_column_int64($0, 3)
+            let inputWatts = pluggedIn ? Self.watts($0, 4) : Self.watts($0, 6)
+            let loadWatts = pluggedIn ? Self.watts($0, 5) : Self.watts($0, 7)
+            return PowerPoint(
+                date: Date(timeIntervalSince1970: Double(sqlite3_column_int64($0, 0)) * 60),
+                percent: sqlite3_column_double($0, 1),
+                pluggedIn: pluggedIn,
+                inputWatts: inputWatts,
+                loadWatts: loadWatts
+            )
         }
         return Self.segmented(points, step: step)
     }

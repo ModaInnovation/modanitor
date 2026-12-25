@@ -65,6 +65,8 @@ final class BundleNameCache: @unchecked Sendable {
 /// 定时读数，并把结果发布给界面。
 @MainActor
 final class Monitor: ObservableObject {
+    typealias SampleProvider = @Sendable (RawSample?, Bool, Bool, PSCache?, Date) -> (RawSample, Snapshot, Bool)
+
     nonisolated static let logURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("modaNitor/slowdowns.json")
     nonisolated static let historyURL = logURL.deletingLastPathComponent().appendingPathComponent("history.sqlite")
@@ -85,12 +87,18 @@ final class Monitor: ObservableObject {
     private let defaults: UserDefaults
     private let logURL: URL
     private let history: HistoryStore
+    private let workspaceNotificationCenter: NotificationCenter
+    private let sampleProvider: SampleProvider
+    private nonisolated(unsafe) var sleepObservers: [NSObjectProtocol] = []
+    private var sampleGeneration: UInt64 = 0
     private var accumulator = MinuteAccumulator()
     private var powerMinute = 0
     private var previous: RawSample?
     private var psCache: PSCache?
     private var loop: Task<Void, Never>?
     private var sampling = false
+    private var stopped = false
+    var hasPreviousSample: Bool { previous != nil }
     private var isSlowdownActive: Bool {
         log.current != nil || snapshot.flatMap(Diagnosis.slowKind) != nil
     }
@@ -129,12 +137,36 @@ final class Monitor: ObservableObject {
         )
     }
 
-    init(defaults: UserDefaults, logURL: URL, historyURL: URL) {
+    init(defaults: UserDefaults, logURL: URL, historyURL: URL,
+         workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         sampleProvider: SampleProvider? = nil) {
         history = HistoryStore(url: historyURL)
         self.defaults = defaults
         self.logURL = logURL
+        self.workspaceNotificationCenter = workspaceNotificationCenter
+        self.sampleProvider = sampleProvider ?? { before, watched, slowActive, cache, now in
+            let thermal = ThermalLevel(ProcessInfo.processInfo.thermalState)
+            return Self.sample(since: before, hot: thermal.rawValue >= ThermalLevel.serious.rawValue, thermal: thermal,
+                               isWatched: watched, isSlowdownActive: slowActive, psCache: cache, now: now)
+        }
         dismissed = Set(defaults.stringArray(forKey: Self.dismissedKey) ?? [])
         log = SlowdownLog.load(from: logURL)
+        sleepObservers = [
+            workspaceNotificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.resetOnPowerTransition(finishLog: true, restartLoop: false) }
+            },
+            workspaceNotificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.resetOnPowerTransition(finishLog: false, restartLoop: true) }
+            },
+        ]
+    }
+
+    deinit { sleepObservers.forEach(workspaceNotificationCenter.removeObserver) }
+
+    private func resetOnPowerTransition(finishLog: Bool, restartLoop: Bool) {
+        sampleGeneration &+= 1; previous = nil; psCache = nil
+        if finishLog, log.finish() { saveLog() }
+        if restartLoop, !stopped, loop != nil { start() }
     }
 
     var slow: SlowKind? { log.current?.kind }
@@ -144,51 +176,52 @@ final class Monitor: ObservableObject {
     }
 
     func start() {
+        guard !stopped else { return }
         loop?.cancel()
         loop = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
-                await self.tick()
-                // 第一次读数还算不出处理器占用，很快再读一次。
-                let seconds: Double = self.snapshot == nil ? 1 : self.isWatched ? 3 : 10
+                guard let self, !self.stopped else { return }
+                let published = await self.tick()
+                guard !Task.isCancelled, !self.stopped else { return }
+                // 第一次读数或唤醒重置后还算不出处理器占用，很快再读一次。
+                let seconds: Double = (!published || self.snapshot == nil) ? 1 : self.isWatched ? 3 : 10
                 try? await Task.sleep(for: .seconds(seconds))
             }
         }
     }
 
-    func stop() {
+    @discardableResult
+    func stop() -> Task<Void, Never>? {
+        stopped = true
+        sampleGeneration &+= 1
+        previous = nil
+        psCache = nil
         loop?.cancel()
         loop = nil
         if log.finish() { saveLog() }
-        // 退出前把不满一分钟的部分也写进去。应用随后就结束，必须等它写完。
-        guard let pending = accumulator.flush() else { return }
-        let done = DispatchSemaphore(value: 0)
-        Task.detached { [history] in
+        // 不阻塞主线程，把尚未满一分钟的数据交给后台刷盘并由调用方按需等待。
+        guard let pending = accumulator.flush() else { return nil }
+        let history = self.history
+        return Task.detached(priority: .utility) {
             try? await history.save(pending.minute, pending.rows)
-            done.signal()
         }
-        _ = done.wait(timeout: .now() + 2)
     }
 
-    func tick(now: Date = Date()) async {
-        guard !sampling else { return }
+    @discardableResult
+    func tick(now: Date = Date()) async -> Bool {
+        guard !sampling, !stopped, !Task.isCancelled else { return false }
         sampling = true
         defer { sampling = false }
+        let generation = sampleGeneration
         let before = previous
         let watched = isWatched
         let slowActive = isSlowdownActive
         let currentCache = psCache
-        let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+        let provider = sampleProvider
         let (raw, next, refreshedPS) = await Task.detached(priority: .utility) {
-            Self.sample(
-                since: before,
-                hot: hot,
-                isWatched: watched,
-                isSlowdownActive: slowActive,
-                psCache: currentCache,
-                now: now
-            )
+            provider(before, watched, slowActive, currentCache, now)
         }.value
+        guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
         previous = raw
         let keepCache = isWatched || log.current != nil || Diagnosis.slowKind(next) != nil
         if keepCache {
@@ -196,16 +229,19 @@ final class Monitor: ObservableObject {
         } else {
             psCache = nil
         }
-        guard before != nil else { return }
+        guard before != nil else { return false }
         snapshot = next
         feedLog(next)
         await record(next)
+        guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
         onUpdate?()
+        return true
     }
 
     nonisolated static func sample(
         since previous: RawSample?,
         hot: Bool,
+        thermal: ThermalLevel? = nil,
         isWatched: Bool,
         isSlowdownActive: Bool,
         psCache: PSCache?,
@@ -238,7 +274,9 @@ final class Monitor: ObservableObject {
             totalMemory: ProcessInfo.processInfo.physicalMemory,
             coreCount: ProcessInfo.processInfo.processorCount,
             blockers: blockers(), power: power(), hot: hot,
-            processesByPID: raw.processes
+            processesByPID: raw.processes,
+            memoryUsed: raw.memoryUsed,
+            thermal: thermal ?? (hot ? .serious : .nominal)
         )
         return (raw, snapshot, refreshedPS)
     }

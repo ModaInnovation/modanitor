@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import ModaAppCore
 import ModaDiagnostics
@@ -771,6 +772,221 @@ final class CoreTests: XCTestCase {
         }
         XCTAssertEqual(chain, ["runner.sh", "App", "Worker"])
         XCTAssertEqual(argumentCalls, [10])
+    }
+
+    @MainActor func testMonitorSleepWakeClearsPreviousAndPreventsPostWakeSpike() async {
+        let suite = "modaNitorTests.\(UUID().uuidString)", defaults = UserDefaults(suiteName: suite)!
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        let center = NotificationCenter(), seenNil = OSAllocatedUnfairLock(initialState: [Bool]())
+        let monitor = Monitor(defaults: defaults, logURL: folder.appendingPathComponent("log.json"),
+                              historyURL: folder.appendingPathComponent("history.sqlite"), workspaceNotificationCenter: center) { before, _, _, _, _ in
+            seenNil.withLock { $0.append(before == nil) }
+            let raw = sample([process(10, "/opt/a", memory: 200 << 20)], at: before == nil ? 1 : 2, busy: before == nil ? 10 : 90, total: 100)
+            return (raw, snapshot(Usage.group(raw, since: before, arguments: { _ in [] }).apps, busy: before == nil ? 0 : 0.2), false)
+        }
+        let t1 = await monitor.tick(); XCTAssertFalse(t1); XCTAssertTrue(monitor.hasPreviousSample)
+        let t2 = await monitor.tick(); XCTAssertTrue(t2)
+        center.post(name: NSWorkspace.willSleepNotification, object: nil); XCTAssertFalse(monitor.hasPreviousSample)
+        let t3 = await monitor.tick(); XCTAssertFalse(t3)
+        center.post(name: NSWorkspace.didWakeNotification, object: nil); XCTAssertFalse(monitor.hasPreviousSample)
+        let t4 = await monitor.tick(); XCTAssertFalse(t4)
+        let t5 = await monitor.tick(); XCTAssertTrue(t5)
+        XCTAssertEqual(seenNil.withLock { $0 }, [true, false, true, true, false])
+    }
+
+    @MainActor func testMonitorStopFlushesWithoutBlockingMainThread() async throws {
+        let suite = "modaNitorTests.\(UUID().uuidString)", defaults = UserDefaults(suiteName: suite)!
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let historyURL = folder.appendingPathComponent("history.sqlite")
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        let monitor = Monitor(defaults: defaults, logURL: folder.appendingPathComponent("log.json"),
+                              historyURL: historyURL, workspaceNotificationCenter: NotificationCenter()) { _, _, _, _, _ in
+            let raw = sample([process(10, "/Applications/Demo.app/Contents/MacOS/Demo", memory: 256 << 20)], at: 1)
+            return (raw, snapshot(Usage.group(raw, since: nil, arguments: { _ in [] }).apps), false)
+        }
+        let now = Date(); await monitor.tick(now: now); await monitor.tick(now: now + 1)
+        let flushTask = monitor.stop(); XCTAssertNotNil(flushTask); XCTAssertNil(monitor.stop())
+        await flushTask?.value
+        let saved = try await HistoryStore(url: historyURL).apps(since: now - 120)
+        XCTAssertEqual(saved.map(\.id), ["/Applications/Demo.app"])
+        await AppController.waitForShutdown(Task {}, timeout: .milliseconds(200))
+        let slow = Task<Void, Never> { try? await Task.sleep(for: .seconds(10)) }; let begin = ContinuousClock.now
+        await AppController.waitForShutdown(slow, timeout: .milliseconds(50))
+        XCTAssertLessThan(ContinuousClock.now - begin, .milliseconds(500)); slow.cancel()
+    }
+
+    @MainActor func testMonitorStopDiscardsInFlightTickAndBlocksRestart() async {
+        let suite = "modaNitorTests.\(UUID().uuidString)", defaults = UserDefaults(suiteName: suite)!
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        let entered = OSAllocatedUnfairLock(initialState: false), release = DispatchSemaphore(value: 0)
+        var updates = 0
+        let monitor = Monitor(defaults: defaults, logURL: folder.appendingPathComponent("log.json"),
+                              historyURL: folder.appendingPathComponent("history.sqlite"), workspaceNotificationCenter: NotificationCenter()) { _, _, _, _, _ in
+            entered.withLock { $0 = true }
+            _ = release.wait(timeout: .now() + 2)
+            let raw = sample([process(10, "/opt/a", memory: 256 << 20)], at: 1)
+            return (raw, snapshot(Usage.group(raw, since: nil, arguments: { _ in [] }).apps), false)
+        }
+        monitor.onUpdate = { updates += 1 }
+        let inFlight = Task { @MainActor in await monitor.tick() }
+        await waitUntil { entered.withLock { $0 } }
+        _ = monitor.stop()
+        release.signal()
+        let published = await inFlight.value
+        XCTAssertFalse(published)
+        XCTAssertFalse(monitor.hasPreviousSample)
+        XCTAssertNil(monitor.snapshot)
+        XCTAssertEqual(updates, 0)
+        monitor.start()
+        let afterStop = await monitor.tick()
+        XCTAssertFalse(afterStop)
+        XCTAssertNil(monitor.snapshot)
+    }
+
+    func testDevToolClassificationAndFalsePositives() {
+        let cases: [(String, [String], DevToolKind)] = [
+            ("/opt/homebrew/bin/claude", [], .claude), ("/Users/u/.local/share/claude/versions/2.1.12", [], .claude),
+            ("/usr/local/bin/node", ["node", "/opt/lib/node_modules/@openai/codex/bin/codex.js"], .codex),
+            ("/tmp/codex-aarch64-apple-darwin", [], .codex), ("/opt/codex/bin/cli", [], .codex),
+            ("/opt/homebrew/bin/opencode", [], .opencode), ("/usr/local/bin/node", ["node", "/app/node_modules/next/dist/bin/next", "dev"], .next),
+            ("/usr/local/bin/node", ["node", "/app/node_modules/next/dist/server/lib/start-server.js"], .next),
+            ("/usr/local/bin/node", ["next-server (v15.1.0)"], .next),
+            ("/usr/local/bin/node", ["node", "--no-warnings", "--enable-source-maps", "--max-old-space-size=4096", "--inspect", "--require", "./p.js", "/app/node_modules/.bin/next", "dev"], .next),
+            ("/usr/local/bin/node", ["node", "/app/node_modules/.bin/vite"], .vite), ("/opt/homebrew/bin/uv", ["uv", "run", "pytest"], .uv),
+            ("/opt/homebrew/bin/python3.12", ["python3.12", "-m", "http.server"], .python), ("/usr/local/bin/node", ["node", "/app/server.js"], .node),
+            ("/opt/homebrew/bin/qemu-system-aarch64", [], .qemu), ("/opt/homebrew/bin/tart", [], .tart),
+            ("/usr/bin/swift-frontend", [], .swift), ("/Users/a/.cargo/bin/cargo", [], .cargo), ("/opt/homebrew/bin/go", [], .go),
+        ]
+        for (path, args, expected) in cases { XCTAssertEqual(DevAttribution.classify(path: path, arguments: args)?.kind, expected, path) }
+        let labeledCases: [(String, [String], DevToolKind, String)] = [
+            ("/opt/homebrew/bin/python3.12", ["python3.12", "-m", "http.server"], .python, "Python · http.server"),
+            ("/opt/homebrew/bin/python3", ["python3", "agent.py", "--model", "claude"], .python, "Python · agent.py"),
+            ("/opt/homebrew/bin/python3", ["python3", "eval.py", "--model", "codex"], .python, "Python · eval.py"),
+            ("/usr/local/bin/node", ["node", "server.js", "--mode", "next"], .node, "Node.js · server.js"),
+            ("/opt/homebrew/bin/uv", ["uv", "run", "pytest", "-k", "next"], .uv, "uv"),
+            ("/opt/homebrew/bin/python3", ["python3", "-c", "print('a.py')"], .python, "Python"),
+            ("/usr/local/bin/node", ["node", "-e", "require('./a.js')"], .node, "Node.js"),
+            ("/usr/local/bin/node", ["node", "--eval", "import('next')"], .node, "Node.js"),
+        ]
+        for (path, args, kind, label) in labeledCases {
+            XCTAssertEqual(DevAttribution.classify(path: path, arguments: args), DevToolMatch(kind: kind, label: label), args.joined(separator: " "))
+        }
+        for nonMatch in ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Ghostty.app/Contents/MacOS/Ghostty",
+                         "/Applications/Goodnotes.app/Contents/MacOS/Goodnotes", "/usr/local/bin/nextcloud", "/usr/libexec/uvcassistant",
+                         "/Applications/SwiftBar.app/Contents/MacOS/SwiftBar", "/usr/libexec/logd"] {
+            XCTAssertNil(DevAttribution.classify(path: nonMatch), nonMatch)
+        }
+    }
+
+    func testSafeTerminateEligibilityGuards() {
+        let myUID = getuid(), myPID = getpid()
+        let leader = process(100, "/Applications/Term.app/Contents/MacOS/Term", uid: myUID)
+        let child = process(200, "/opt/homebrew/bin/node", ppid: 100, owner: 100, uid: myUID)
+        let grouped = Usage.group(sample([leader, child]), since: nil, arguments: { _ in [] })
+        let app = grouped.apps.first { $0.id == "/Applications/Term.app" }!
+        XCTAssertTrue(DevAttribution.canTerminate(child, in: app, ownerByPID: grouped.ownerByPID, myUID: myUID, myPID: myPID))
+        for bad in [process(0, child.path, ppid: 100, owner: 100, uid: myUID), process(1, child.path, ppid: 100, owner: 100, uid: myUID),
+                    process(-5, child.path, ppid: 100, owner: 100, uid: myUID), process(myPID, child.path, ppid: 100, owner: 100, uid: myUID),
+                    process(201, child.path, ppid: 100, owner: 100, uid: myUID + 1), process(202, "/usr/libexec/node", ppid: 100, owner: 100, uid: myUID), leader] {
+            XCTAssertFalse(DevAttribution.canTerminate(bad, in: app, ownerByPID: [bad.pid: app.id], myUID: myUID, myPID: myPID))
+        }
+        let sysApp = groups([process(50, "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", uid: myUID)]).values.first!
+        XCTAssertFalse(DevAttribution.canTerminate(child, in: sysApp, ownerByPID: [child.pid: sysApp.id], myUID: myUID, myPID: myPID))
+        XCTAssertFalse(DevAttribution.canTerminate(child, in: app, ownerByPID: [:], myUID: myUID, myPID: myPID))
+        var signals: [(pid_t, Int32)] = []
+        XCTAssertFalse(DevAttribution.terminate(leader, in: app, ownerByPID: grouped.ownerByPID, myUID: myUID, myPID: myPID, isAlive: { _, _ in true }, sendSignal: { signals.append(($0, $1)); return 0 }))
+        XCTAssertTrue(DevAttribution.terminate(child, in: app, ownerByPID: grouped.ownerByPID, myUID: myUID, myPID: myPID, isAlive: { _, _ in false }, sendSignal: { signals.append(($0, $1)); return 0 }))
+        XCTAssertTrue(signals.isEmpty)
+        XCTAssertTrue(DevAttribution.terminate(child, in: app, ownerByPID: grouped.ownerByPID, myUID: myUID, myPID: myPID, isAlive: { _, _ in true }, sendSignal: { signals.append(($0, $1)); return 0 }))
+        XCTAssertEqual(signals.map(\.0), [200]); XCTAssertEqual(signals.map(\.1), [SIGTERM])
+        XCTAssertTrue(DevAttribution.terminate(child, in: app, ownerByPID: grouped.ownerByPID, myUID: myUID, myPID: myPID, isAlive: { _, _ in true }, sendSignal: { _, _ in -1 }, lastError: { ESRCH }))
+        XCTAssertFalse(DevAttribution.terminate(child, in: app, ownerByPID: grouped.ownerByPID, myUID: myUID, myPID: myPID, isAlive: { _, _ in true }, sendSignal: { _, _ in -1 }, lastError: { EPERM }))
+
+        let claudeGUI = process(300, "/Applications/Claude.app/Contents/MacOS/Claude", uid: myUID)
+        let claudeHelper = process(301, "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper", ppid: 300, owner: 300, uid: myUID)
+        let claudeCLI = process(302, "/opt/homebrew/bin/claude", ppid: 300, owner: 300, uid: myUID)
+        let claudeRaw = sample([claudeGUI, claudeHelper, claudeCLI])
+        let claudeGroup = Usage.group(claudeRaw, since: nil, arguments: { _ in [] })
+        let inspected = DevAttribution.inspect(app: claudeGroup.apps[0], processes: claudeRaw.processes, ownerByPID: claudeGroup.ownerByPID,
+                                               myUID: myUID, myPID: myPID, arguments: { _ in [] }, workingDirectory: { _ in nil }, listeningPorts: { _ in [] })
+        XCTAssertEqual(inspected.map(\.pid), [302])
+    }
+
+    func testLibprocParsersHandleEmptyAndDeniedGracefully() {
+        var vnode = proc_vnodepathinfo(); let vnodeSize = Int32(MemoryLayout<proc_vnodepathinfo>.stride)
+        XCTAssertNil(DevAttribution.parseWorkingDirectory(from: vnode, returnSize: 0))
+        XCTAssertNil(DevAttribution.parseWorkingDirectory(from: vnode, returnSize: vnodeSize - 1))
+        XCTAssertNil(DevAttribution.parseWorkingDirectory(from: vnode, returnSize: vnodeSize))
+        withUnsafeMutableBytes(of: &vnode.pvi_cdir.vip_path) { buf in for (i, b) in "/tmp/demo".utf8.enumerated() { buf[i] = b } }
+        XCTAssertEqual(DevAttribution.parseWorkingDirectory(from: vnode, returnSize: vnodeSize), "/tmp/demo")
+        let sockSize = Int32(MemoryLayout<socket_fdinfo>.stride)
+        func v4Sock(_ addr: String, state: Int32 = TSI_S_LISTEN, kind: Int32 = Int32(SOCKINFO_TCP), port: UInt16 = 3000) -> socket_fdinfo {
+            var s = socket_fdinfo(); s.psi.soi_kind = kind; s.psi.soi_family = AF_INET
+            s.psi.soi_proto.pri_tcp.tcpsi_state = state
+            s.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport = Int32(port.bigEndian)
+            s.psi.soi_proto.pri_tcp.tcpsi_ini.insi_laddr.ina_46.i46a_addr4.s_addr = inet_addr(addr)
+            return s
+        }
+        func v6Sock(_ bytes: [UInt8]) -> socket_fdinfo {
+            var s = socket_fdinfo(); s.psi.soi_kind = Int32(SOCKINFO_TCP); s.psi.soi_family = AF_INET6
+            s.psi.soi_proto.pri_tcp.tcpsi_state = TSI_S_LISTEN
+            s.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport = Int32(UInt16(3000).bigEndian)
+            withUnsafeMutableBytes(of: &s.psi.soi_proto.pri_tcp.tcpsi_ini.insi_laddr.ina_6) { buf in for (i, b) in bytes.enumerated() { buf[i] = b } }
+            return s
+        }
+        XCTAssertNil(DevAttribution.parseListeningTCPPort(from: v4Sock("127.0.0.1"), returnSize: 0))
+        for addr in ["0.0.0.0", "127.0.0.1", "127.42.0.1"] {
+            let parsed = DevAttribution.parseListeningTCPPort(from: v4Sock(addr), returnSize: sockSize)
+            XCTAssertEqual(parsed, ListeningPort(port: 3000, isLocalhost: true), addr)
+            XCTAssertEqual(parsed?.displayText, "localhost:3000")
+        }
+        let lan4 = DevAttribution.parseListeningTCPPort(from: v4Sock("192.168.1.10"), returnSize: sockSize)
+        XCTAssertEqual(lan4, ListeningPort(port: 3000, isLocalhost: false)); XCTAssertEqual(lan4?.displayText, ":3000")
+        for bytes: [UInt8] in [
+            Array(repeating: 0, count: 16),
+            Array(repeating: 0, count: 15) + [1],
+            Array(repeating: 0, count: 10) + [0xFF, 0xFF, 0, 0, 0, 0],
+            Array(repeating: 0, count: 10) + [0xFF, 0xFF, 127, 0, 0, 1],
+        ] {
+            XCTAssertEqual(DevAttribution.parseListeningTCPPort(from: v6Sock(bytes), returnSize: sockSize), ListeningPort(port: 3000, isLocalhost: true))
+        }
+        for bytes: [UInt8] in [
+            Array(repeating: 0, count: 10) + [0xFF, 0xFF, 192, 168, 1, 10],
+            [0x20, 0x01, 0x0d, 0xb8] + Array(repeating: 0, count: 11) + [1],
+        ] {
+            XCTAssertEqual(DevAttribution.parseListeningTCPPort(from: v6Sock(bytes), returnSize: sockSize), ListeningPort(port: 3000, isLocalhost: false))
+        }
+        XCTAssertNil(DevAttribution.parseListeningTCPPort(from: v4Sock("127.0.0.1", state: TSI_S_CLOSED), returnSize: sockSize))
+        XCTAssertNil(DevAttribution.parseListeningTCPPort(from: v4Sock("127.0.0.1", kind: Int32(SOCKINFO_UN)), returnSize: sockSize))
+        XCTAssertNil(DevAttribution.parseListeningTCPPort(from: v4Sock("127.0.0.1", port: 0), returnSize: sockSize))
+        XCTAssertNil(DevAttribution.workingDirectory(for: -1)); XCTAssertEqual(DevAttribution.listeningPorts(for: -1), []); XCTAssertEqual(DevAttribution.listeningPorts(for: 0), [])
+        XCTAssertNil(DevAttribution.shortPath("   ")); XCTAssertEqual(DevAttribution.shortPath("/Users/u", home: "/Users/u"), "~")
+        XCTAssertEqual(DevAttribution.shortPath("/Users/u/code/app", home: "/Users/u"), "~/code/app")
+        XCTAssertEqual(DevAttribution.shortPath("/Users/u/a/b/c/modanitor/feat", home: "/Users/u"), "~/…/modanitor/feat")
+        XCTAssertEqual(DevAttribution.shortPath("/opt/a/b/c/server", home: "/Users/u"), "/…/c/server")
+    }
+
+    func testPopoverTelemetryAndMenuBarReadout() {
+        let a = groups([process(1, "/opt/idle", memory: gigabyte)]).values.first!, b = groups([process(2, "/opt/heavy", memory: 8 * gigabyte)]).values.first!
+        let c = Usage.group(sample([process(3, "/opt/cpu", cpu: 8_000_000_000, memory: gigabyte)], at: 1),
+                            since: sample([process(3, "/opt/cpu", cpu: 0, memory: gigabyte)], at: 0), arguments: { _ in [] }).apps[0]
+        let d = groups([process(4, "/opt/mid", memory: 4 * gigabyte)]).values.first!
+        let snap = Snapshot(apps: [a, b, c, d], ownerByPID: [:], busy: 0.25, pressure: .normal, swapUsed: 1 << 30, totalMemory: 32 * gigabyte, coreCount: 10,
+                            blockers: [], power: PowerState(hasBattery: true, pluggedIn: true, charging: true, percent: 85, loadWatts: 22),
+                            hot: false, memoryUsed: 16 * gigabyte, thermal: .nominal)
+        XCTAssertEqual(PopoverTelemetry.topApps(from: snap).map(\.id), ["/opt/cpu", "/opt/heavy", "/opt/mid"])
+        let calm = Diagnosis.report(snap, slow: nil), slow = Diagnosis.report(snap, slow: .cpu)
+        XCTAssertEqual(MenuBarReadout.title(snapshot: snap, report: calm, enabled: false), "")
+        XCTAssertEqual(MenuBarReadout.title(snapshot: snap, report: calm, enabled: true), "25% · 16G")
+        ModaLocale.shared.preference = .chinese
+        XCTAssertEqual(MenuBarReadout.title(snapshot: snap, report: slow, enabled: true), "变慢"); XCTAssertEqual(PopoverTelemetry.thermalLabel(.nominal), "正常")
+        XCTAssertEqual(PopoverTelemetry.thermalDetail(.nominal), "散热良好"); XCTAssertEqual(PopoverTelemetry.thermalDetail(.fair), "未降速"); XCTAssertEqual(PopoverTelemetry.thermalDetail(.serious), "正在降速")
+        ModaLocale.shared.preference = .english
+        XCTAssertEqual(MenuBarReadout.title(snapshot: snap, report: slow, enabled: true), "Slow"); XCTAssertEqual(PopoverTelemetry.thermalLabel(.nominal), "Nominal")
+        XCTAssertEqual(PopoverTelemetry.thermalDetail(.nominal), "Cool"); XCTAssertEqual(PopoverTelemetry.thermalDetail(.fair), "No throttling"); XCTAssertEqual(PopoverTelemetry.thermalDetail(.serious), "Throttling")
+        XCTAssertEqual(PopoverTelemetry.memorySummary(snap).detail, "Swap 1.0 GB")
     }
 
     @MainActor private func waitUntil(_ condition: @escaping @MainActor () -> Bool) async {
