@@ -73,37 +73,53 @@ struct HistoryPage: View {
     @ViewState private var apps: [HistoryApp]?
     @ViewState private var sort: HistorySort?
     @ViewState private var showAll = false
+    /// 展开的应用里正在看哪种进程，空字符串表示全部。
+    @ViewState private var process = ""
     @ViewState private var confirmClear = false
     private let shortList = 15
 
     var body: some View {
         HStack {
             ModaSegmentedPicker(tr("时间范围", "Range"), selection: $range, options: HistoryRange.allCases) { $0.title }
-            Spacer()
+            SearchField(text: $controller.query)
             MetricPicker(byCPU: $byCPU)
         }
         .task(id: "\(range.rawValue)-\(monitor.savedMinute)") { apps = await monitor.historyApps(range) }
 
         if let apps, !apps.isEmpty {
             let sorted = HistorySort.apply(sort, to: apps, byCPU: byCPU)
-            let visible = showAll ? sorted : sorted.enumerated().filter { $0.offset < shortList || $0.element.id == controller.expandedHistory }.map(\.element)
+            let searching = !controller.query.trimmingCharacters(in: .whitespaces).isEmpty
+            let visible = showAll || searching ? sorted : sorted.enumerated().filter { $0.offset < shortList || $0.element.id == controller.expandedHistory }.map(\.element)
+            let matches = visible.compactMap { app in
+                Usage.search(controller.query, name: app.name, id: app.id, processes: app.processes, processName: \.id).map { (app: app, processes: $0) }
+            }
             ModaSettingsCard {
-                HStack(spacing: 8) {
-                    header(.name, tr("应用", "App"), width: nil)
-                    header(.average, tr("平均", "Average"), width: 74)
-                    header(.peak, tr("最高", "Peak"), width: 74)
-                    header(.time, tr("运行时长", "Active"), width: 122)
+                if matches.isEmpty {
+                    NoMatches(query: $controller.query, message: tr("可以换个时间范围再试。占用很小的进程没有记录。", "Try another time range. Very small processes aren’t recorded."))
+                } else {
+                    HStack(spacing: 8) {
+                        header(.name, tr("应用", "App"), width: nil)
+                        header(.average, tr("平均", "Average"), width: 74)
+                        header(.peak, tr("最高", "Peak"), width: 74)
+                        header(.time, tr("运行时长", "Active"), width: 122)
+                    }
                 }
                 LazyVStack(spacing: 0) {
-                    ForEach(visible) { app in
+                    ForEach(matches, id: \.app.id) { app, processes in
                         ModaSettingsDivider()
                         row(app)
+                        if !processes.isEmpty {
+                            VStack(spacing: 0) {
+                                ForEach(processes.sorted { byCPU ? $0.cores > $1.cores : $0.memory > $1.memory }) { processRow($0, in: app) }
+                            }
+                            .padding(.bottom, 8)
+                        }
                         if controller.expandedHistory == app.id {
-                            HistoryDetail(app: app, range: range, byCPU: byCPU, monitor: monitor)
+                            HistoryDetail(app: app, range: range, byCPU: byCPU, monitor: monitor, process: $process)
                         }
                     }
                 }
-                if sorted.count > shortList {
+                if sorted.count > shortList, !searching {
                     ModaSettingsDivider()
                     ShowAllButton(showAll: $showAll, limit: shortList, total: sorted.count)
                 }
@@ -137,7 +153,10 @@ struct HistoryPage: View {
 
     private func row(_ app: HistoryApp) -> some View {
         let expanded = controller.expandedHistory == app.id
-        return Button { controller.expandedHistory = expanded ? nil : app.id } label: {
+        return Button {
+            process = ""
+            controller.expandedHistory = expanded ? nil : app.id
+        } label: {
             HStack(spacing: 8) {
                 HStack(spacing: 7) {
                     DisclosureChevron(expanded: expanded)
@@ -156,6 +175,31 @@ struct HistoryPage: View {
         .buttonStyle(.plain)
         .help(app.name)
         .accessibilityHint(expanded ? tr("收起曲线", "Hide chart") : tr("展开曲线", "Show chart"))
+    }
+
+    /// 搜索命中的进程，点一下直接看它自己的曲线。
+    private func processRow(_ item: HistoryProcess, in app: HistoryApp) -> some View {
+        let selected = controller.expandedHistory == app.id && process == item.id
+        return Button {
+            process = selected ? "" : item.id
+            controller.expandedHistory = selected ? nil : app.id
+        } label: {
+            HStack(spacing: 8) {
+                Text(verbatim: item.id).fontWeight(selected ? .semibold : .regular).lineLimit(1).truncationMode(.middle)
+                    .padding(.leading, 42).frame(maxWidth: .infinity, alignment: .leading)
+                numbers(byCPU ? Format.cores(item.cores) : Format.memory(UInt64(item.memory)),
+                        byCPU ? Format.cores(item.peakCores) : Format.memory(UInt64(item.peakMemory)),
+                        Format.shortDuration(Double(item.minutes) * 60))
+            }
+            .font(ModaTypography.caption.monospacedDigit())
+            .foregroundStyle(selected ? ModaTheme.accentText : ModaTheme.quiet)
+            .frame(height: 26)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(item.id)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityHint(selected ? tr("收起曲线", "Hide chart") : tr("展开曲线", "Show chart"))
     }
 
     private func header(_ column: HistorySort.Column, _ title: String, width: CGFloat?) -> some View {
@@ -192,17 +236,18 @@ private struct HistoryDetail: View {
     let range: HistoryRange
     let byCPU: Bool
     @ObservedObject var monitor: Monitor
-    @ViewState private var process = ""
-    @ViewState private var processes: [HistoryProcess] = []
+    @Binding var process: String
     @ViewState private var points: [HistoryPoint] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HistoryChart(points: points, range: range, byCPU: byCPU, slowdowns: monitor.slowdowns)
-            if processes.count > 1 {
+            if app.processes.count > 1 {
                 VStack(spacing: 1) {
                     processRow("", tr("全部进程", "All processes"), app.memory, app.peakMemory, app.cores, app.peakCores)
-                    ForEach(processes.sorted { byCPU ? $0.cores > $1.cores : $0.memory > $1.memory }.prefix(8)) {
+                    // 从搜索结果点进来的进程即使排在后面也要露出来。
+                    let sorted = app.processes.sorted { byCPU ? $0.cores > $1.cores : $0.memory > $1.memory }
+                    ForEach(sorted.enumerated().filter { $0.offset < 8 || $0.element.id == process }.map(\.element)) {
                         processRow($0.id, $0.id, $0.memory, $0.peakMemory, $0.cores, $0.peakCores)
                     }
                 }
@@ -213,7 +258,6 @@ private struct HistoryDetail: View {
         .padding(.bottom, 10)
         .task(id: "\(range.rawValue)-\(process)-\(monitor.savedMinute)") {
             points = await monitor.historyPoints(app: app.id, process: process, range)
-            processes = await monitor.historyProcesses(app: app.id, range)
         }
     }
 

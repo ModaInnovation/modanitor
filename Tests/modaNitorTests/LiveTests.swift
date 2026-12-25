@@ -127,6 +127,12 @@ final class LiveTests: XCTestCase {
                 controller.page = page
                 try await render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 640), dark, "\(directory)/\(page.rawValue)-\(suffix).png")
             }
+            controller.query = "docker"
+            for page in [Page.usage, .history] {
+                controller.page = page
+                try await render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 640), dark, "\(directory)/\(page.rawValue)-search-\(suffix).png")
+            }
+            controller.query = ""
             try await render(PopoverView(monitor: monitor, actions: actions), nil, dark, "\(directory)/popover-\(suffix).png")
         }
     }

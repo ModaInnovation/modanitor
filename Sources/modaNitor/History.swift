@@ -70,6 +70,7 @@ struct HistoryApp: Equatable, Identifiable, Sendable {
     let cores: Double
     let peakCores: Double
     let minutes: Int
+    var processes: [HistoryProcess] = []
 }
 
 struct HistoryProcess: Equatable, Identifiable, Sendable {
@@ -78,6 +79,7 @@ struct HistoryProcess: Equatable, Identifiable, Sendable {
     let peakMemory: Double
     let cores: Double
     let peakCores: Double
+    let minutes: Int
 }
 
 /// 表头排序：点一下倒序，再点正序，第三下恢复默认（平均占用从高到低）。
@@ -135,7 +137,8 @@ struct MinuteAccumulator: Sendable {
         minute = now
         for app in apps {
             record(SeriesKey(app: app.id, name: app.name, process: ""), Double(app.memory), app.cores)
-            guard app.processes.count > 1 else { continue }
+            // 只有一种进程且和应用同名时不重复记录；不同名的要记，否则历史里搜不到这个进程。
+            guard app.processes.count > 1 || app.processes.first?.name != Usage.baseName(app.id) else { continue }
             for process in app.processes {
                 record(SeriesKey(app: app.id, name: app.name, process: process.name), Double(process.memory), process.cores)
             }
@@ -230,25 +233,19 @@ actor HistoryStore {
 
     func apps(since: Date) throws -> [HistoryApp] {
         try open()
-        return try query("""
-            SELECT series.app, series.name, AVG(memory), MAX(peak_memory), AVG(cores), MAX(peak_cores), COUNT(*)
+        let rows = try query("""
+            SELECT series.app, series.name, series.process, AVG(memory), MAX(peak_memory), AVG(cores), MAX(peak_cores), COUNT(*)
             FROM sample JOIN series ON series.id = sample.series
-            WHERE series.process = '' AND minute >= ? GROUP BY series.id
+            WHERE minute >= ? GROUP BY series.id
             """, [.int(Self.minute(since))]) {
-            HistoryApp(id: Self.text($0, 0), name: Self.text($0, 1), memory: Self.bytes($0, 2), peakMemory: Self.bytes($0, 3),
-                       cores: Self.cores($0, 4), peakCores: Self.cores($0, 5), minutes: Int(sqlite3_column_int64($0, 6)))
+            (app: Self.text($0, 0), name: Self.text($0, 1), usage: HistoryProcess(
+                id: Self.text($0, 2), memory: Self.bytes($0, 3), peakMemory: Self.bytes($0, 4),
+                cores: Self.cores($0, 5), peakCores: Self.cores($0, 6), minutes: Int(sqlite3_column_int64($0, 7))))
         }
-    }
-
-    func processes(app: String, since: Date) throws -> [HistoryProcess] {
-        try open()
-        return try query("""
-            SELECT series.process, AVG(memory), MAX(peak_memory), AVG(cores), MAX(peak_cores)
-            FROM sample JOIN series ON series.id = sample.series
-            WHERE series.app = ? AND series.process <> '' AND minute >= ? GROUP BY series.id
-            """, [.text(app), .int(Self.minute(since))]) {
-            HistoryProcess(id: Self.text($0, 0), memory: Self.bytes($0, 1), peakMemory: Self.bytes($0, 2),
-                           cores: Self.cores($0, 3), peakCores: Self.cores($0, 4))
+        let processes = Dictionary(grouping: rows.filter { !$0.usage.id.isEmpty }, by: \.app)
+        return rows.filter(\.usage.id.isEmpty).map { app, name, total in
+            HistoryApp(id: app, name: name, memory: total.memory, peakMemory: total.peakMemory, cores: total.cores, peakCores: total.peakCores,
+                       minutes: total.minutes, processes: processes[app]?.map(\.usage) ?? [])
         }
     }
 

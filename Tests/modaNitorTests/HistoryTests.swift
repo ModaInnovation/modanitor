@@ -37,7 +37,11 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(total.peakMemory, Double(5 * gigabyte))
         XCTAssertEqual(finished.rows[SeriesKey(app: app, name: "A", process: "Helper")]?.memory, Double(2 * gigabyte))
         XCTAssertEqual(finished.rows.count, 3)
-        // 只有一种进程时，和应用合计相同，不重复记录。
+        // 只有一种进程但和应用不同名，也要记下来才搜得到。
+        XCTAssertEqual(accumulator.flush()?.rows.keys.map(\.process).sorted(), ["", "Main"])
+        // 同名时和应用合计相同，不重复记录。
+        let single = process(20, "/usr/bin/tool", owner: 20, cpu: 0, memory: gigabyte)
+        _ = accumulator.add(Usage.group(sample([single]), since: nil, arguments: { _ in [] }).apps, at: start)
         XCTAssertEqual(accumulator.flush()?.rows.count, 1)
         XCTAssertNil(accumulator.flush())
     }
@@ -66,8 +70,9 @@ final class HistoryTests: XCTestCase {
         let points = try await store.points(app: "A", since: start, step: 5)
         XCTAssertEqual(points.map(\.date), [start, start + 300])
         XCTAssertEqual(points[0].memory, 120 * megabyte, accuracy: 1)
-        let processes = try await store.processes(app: "A", since: start)
-        XCTAssertEqual(processes.map(\.id), ["x"])
+        XCTAssertEqual(a.processes.map(\.id), ["x"])
+        XCTAssertEqual(a.processes.first?.minutes, 10)
+        XCTAssertEqual(all.first { $0.id == "B" }?.processes, [])
         let recent = try await store.apps(since: start + 300)
         XCTAssertEqual(recent.first { $0.id == "A" }?.minutes, 5)
     }
@@ -106,6 +111,22 @@ final class HistoryTests: XCTestCase {
         let count = try await store.apps(since: start).count
         XCTAssertEqual(count, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path + ".damaged"))
+    }
+
+    // MARK: 搜索
+
+    func testSearchMatchesAppAndProcessNames() {
+        func search(_ query: String, _ name: String = "微信", _ processes: [String] = ["WeChat", "WeChatAppEx Helper", "Crash"]) -> [String]? {
+            Usage.search(query, name: name, id: "/Applications/WeChat.app", processes: processes, processName: { $0 })
+        }
+        XCTAssertEqual(search("  "), [])
+        XCTAssertEqual(search("微信"), [])
+        XCTAssertEqual(search(" helper "), ["WeChatAppEx Helper"])
+        XCTAssertEqual(search("wechat"), ["WeChat", "WeChatAppEx Helper"])
+        XCTAssertNil(search("docker"))
+        // 只有一种进程：应用已经命中就不重复列，只有进程命中才列出来。
+        XCTAssertEqual(search("wechat", "微信", ["WeChat"]), [])
+        XCTAssertEqual(search("main", "微信", ["Main"]), ["Main"])
     }
 
     // MARK: 排序

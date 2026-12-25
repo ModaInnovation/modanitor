@@ -3,6 +3,7 @@ import Foundation
 /// 应用里同名进程的合计。
 struct ProcessUsage: Equatable, Sendable {
     let name: String
+    let count: Int
     let memory: UInt64
     let cores: Double
 }
@@ -63,6 +64,18 @@ enum Usage {
         return last.hasSuffix(".app") ? String(last.dropLast(4)) : last
     }
 
+    /// 按应用名或进程名搜索，返回名称命中的进程；整个应用都不符合时返回 nil。
+    static func search<Process>(_ query: String, name: String, id: String, processes: [Process], processName: (Process) -> String) -> [Process]? {
+        let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        // 应用名可能是翻译过的，「微信」也要能用 WeChat 搜到。
+        let appMatches = name.localizedStandardContains(query) || baseName(id).localizedStandardContains(query)
+        let hits = processes.filter { processName($0).localizedStandardContains(query) }
+        if hits.isEmpty { return appMatches ? [] : nil }
+        // 只有一种进程时和应用那一行数值相同，不重复列出。
+        return appMatches && processes.count == 1 ? [] : hits
+    }
+
     static func processName(_ path: String) -> String {
         let name = baseName(path)
         return name == vmExecutable ? "VirtualMachine" : name
@@ -119,7 +132,7 @@ enum Usage {
                 vmMemory: list.filter { baseName($0.path) == vmExecutable }.reduce(0) { $0 + $1.memory },
                 largest: largest,
                 processes: Dictionary(grouping: list) { processName($0.path) }.map { name, same in
-                    ProcessUsage(name: name, memory: same.reduce(0) { $0 + $1.memory }, cores: same.reduce(0) { $0 + cores($1) })
+                    ProcessUsage(name: name, count: same.count, memory: same.reduce(0) { $0 + $1.memory }, cores: same.reduce(0) { $0 + cores($1) })
                 },
                 isSystem: isSystemPath(key),
                 estimated: list.contains(where: \.estimated),

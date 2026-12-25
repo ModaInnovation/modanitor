@@ -31,6 +31,8 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     @Published var page: Page = .usage
     @Published var expandedApp: String?
     @Published var expandedHistory: String?
+    /// 占用和历史共用的搜索词，切换页面后接着用。
+    @Published var query = ""
     private var status: NSStatusItem?
     private var popover: NSPopover?
     private var window: ModaSettingsWindow?
@@ -112,6 +114,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     // MARK: - 主窗口
 
     func openHistory(_ app: AppUsage) {
+        query = ""
         expandedHistory = app.id
         page = .history
     }
@@ -119,6 +122,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     func open(_ target: Finding.Target) {
         switch target {
         case .app(let id):
+            query = ""
             expandedApp = id
             open(.usage)
         case .sleep: open(Page.sleep)
@@ -136,6 +140,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
                 onSelectTabIndex: { [weak self] in self?.page = Page.allCases[$0] },
                 onWillClose: { [weak self] in
                     self?.windowOpen = false
+                    self?.query = ""
                     self?.updateWatching()
                 }
             ) {
