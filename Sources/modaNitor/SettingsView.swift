@@ -344,6 +344,7 @@ private struct UsageDetail: View {
         let pid: pid_t
         let started: UInt64
         let children: [ProcessIdentity]
+        let refreshNonce: Int
     }
 
     let app: AppUsage
@@ -352,6 +353,7 @@ private struct UsageDetail: View {
     @ObservedObject var controller: AppController
     @ViewState private var chain: [String] = []
     @ViewState private var devChildren: [AttributedProcess] = []
+    @ViewState private var refreshNonce = 0
 
     private var inspectionKey: InspectionKey {
         let myUID = getuid()
@@ -361,7 +363,7 @@ private struct UsageDetail: View {
                   process.pid > 1, process.pid != myPID, !Usage.isSystemPath(process.path) else { return nil }
             return ProcessIdentity(pid: process.pid, started: process.started)
         }.sorted { ($0.pid, $0.started) < ($1.pid, $1.started) }
-        return InspectionKey(appID: app.id, pid: app.largest.pid, started: app.largest.started, children: owned)
+        return InspectionKey(appID: app.id, pid: app.largest.pid, started: app.largest.started, children: owned, refreshNonce: refreshNonce)
     }
 
     var body: some View {
@@ -378,9 +380,20 @@ private struct UsageDetail: View {
             }
             if !devChildren.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(tr("开发与 AI 子进程", "Dev & AI processes")).foregroundStyle(ModaTheme.quiet).padding(.top, 2)
+                    HStack(spacing: 6) {
+                        Text(tr("开发与 AI 子进程", "Dev & AI processes")).foregroundStyle(ModaTheme.quiet)
+                        Spacer()
+                        Button { refreshNonce &+= 1 } label: {
+                            Image(systemName: "arrow.clockwise").font(.system(size: 10, weight: .semibold)).foregroundStyle(ModaTheme.quiet)
+                        }
+                        .buttonStyle(.plain)
+                        .help(tr("刷新监听端口和目录", "Refresh ports and working directory"))
+                        .accessibilityLabel(tr("刷新", "Refresh"))
+                    }
+                    .padding(.top, 2)
                     ForEach(devChildren) { child in
-                        AttributedChildRow(child: child) { controller.stopChildProcess(child, in: app) }
+                        let liveMemory = processes[child.pid].flatMap { $0.started == child.started ? $0.memory : nil } ?? child.memory
+                        AttributedChildRow(child: child, memory: liveMemory) { controller.stopChildProcess(child, in: app) }
                     }
                 }
             }
@@ -402,12 +415,33 @@ private struct UsageDetail: View {
             guard !Task.isCancelled else { return }
             chain = resolvedChain
             devChildren = resolvedChildren
+            // 刚启动的开发服务器可能稍后才绑定端口，展开期间轻量复查两次。
+            for _ in 0..<2 {
+                let pending = devChildren.filter { $0.ports.isEmpty }.map(\.pid)
+                guard !pending.isEmpty else { break }
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { return }
+                let updatedPorts = await Task.detached(priority: .utility) {
+                    Dictionary(uniqueKeysWithValues: pending.map { ($0, DevAttribution.listeningPorts(for: $0)) })
+                }.value
+                guard !Task.isCancelled else { return }
+                var next = devChildren
+                var changed = false
+                for index in next.indices {
+                    if let ports = updatedPorts[next[index].pid], !ports.isEmpty, next[index].ports != ports {
+                        next[index].ports = ports
+                        changed = true
+                    }
+                }
+                if changed { devChildren = next }
+            }
         }
     }
 }
 
 private struct AttributedChildRow: View {
     let child: AttributedProcess
+    let memory: UInt64
     let onStop: () -> Void
 
     var body: some View {
@@ -418,7 +452,7 @@ private struct AttributedChildRow: View {
                 Text(verbatim: "PID \(child.pid)").font(ModaTypography.mono).foregroundStyle(ModaTheme.textTertiary).fixedSize()
                 ForEach(child.ports.prefix(3), id: \.self) { port in
                     let pill = Capsule()
-                    Text(verbatim: "localhost:\(port)")
+                    Text(verbatim: port.displayText)
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(ModaTheme.accentText)
                         .padding(.horizontal, 6)
@@ -428,7 +462,7 @@ private struct AttributedChildRow: View {
                         .fixedSize()
                 }
                 Spacer(minLength: 4)
-                Text(Format.memory(child.memory)).font(ModaTypography.caption.monospacedDigit()).foregroundStyle(ModaTheme.quiet).fixedSize()
+                Text(Format.memory(memory)).font(ModaTypography.caption.monospacedDigit()).foregroundStyle(ModaTheme.quiet).fixedSize()
                 if child.canStop {
                     Button(tr("停止", "Stop"), action: onStop)
                         .buttonStyle(ActionStyle(destructive: true, size: .small))

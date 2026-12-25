@@ -104,7 +104,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         return .terminateLater
     }
 
-    func applicationWillTerminate(_ notification: Notification) { _ = monitor.stop() }
+    func applicationWillTerminate(_ notification: Notification) { terminating = true; _ = monitor.stop() }
 
     static func waitForShutdown(_ task: Task<Void, Never>, timeout: Duration = .seconds(2)) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -268,17 +268,19 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         guard Quitter.quit(target) else { return showStillRunning(app) }
-        Task {
+        Task { [weak self] in
             // 正常退出通常几秒内完成；还在的话多半是在等用户确认保存。
             for _ in 0..<20 {
                 try? await Task.sleep(for: .milliseconds(500))
+                guard let self, !self.terminating else { return }
                 if !Quitter.isRunning(target) {
                     ModaHUD.shared.show(symbol: "checkmark.circle", message: tr(Format.chinese("已退出 \(app.name)"), "Quit \(app.name)"), tone: .success)
-                    monitor.start()
+                    self.monitor.start()
                     return
                 }
             }
-            showStillRunning(app)
+            guard let self, !self.terminating else { return }
+            self.showStillRunning(app)
         }
     }
 
@@ -292,7 +294,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         let alert = NSAlert()
         alert.messageText = tr("停止「\(child.label)」？", "Stop “\(child.label)”?")
         var lines = ["PID \(child.pid)"]
-        if !child.ports.isEmpty { lines.append(child.ports.map { "localhost:\($0)" }.joined(separator: ", ")) }
+        if !child.ports.isEmpty { lines.append(child.ports.map(\.displayText).joined(separator: ", ")) }
         if let shortCWD = child.shortCWD { lines.append(shortCWD) }
         lines.append(tr("将发送 SIGTERM 请求正常停止，未保存的内容可能会丢失。", "Sends SIGTERM to stop this process cleanly. Unsaved work may be lost."))
         alert.informativeText = lines.joined(separator: "\n")
@@ -301,17 +303,24 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         alert.addButton(withTitle: tr("取消")).keyEquivalent = "\u{1b}"
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        if !Sampler.isAlive(child.pid, started: child.started) {
+            ModaHUD.shared.show(symbol: "checkmark.circle", message: tr("已停止 \(child.label)", "Stopped \(child.label)"), tone: .success)
+            if !terminating { monitor.start() }
+            return
+        }
         guard DevAttribution.terminate(child.process, in: app, ownerByPID: monitor.snapshot?.ownerByPID ?? [:]) else {
             return ModaHUD.shared.show(symbol: "exclamationmark.circle", message: tr("未能停止 \(child.label)", "Could not stop \(child.label)"), tone: .warning)
         }
-        Task {
+        Task { [weak self] in
             for _ in 0..<10 {
                 try? await Task.sleep(for: .milliseconds(500))
+                guard let self, !self.terminating else { return }
                 if !Sampler.isAlive(child.pid, started: child.started) {
                     ModaHUD.shared.show(symbol: "checkmark.circle", message: tr("已停止 \(child.label)", "Stopped \(child.label)"), tone: .success)
-                    return monitor.start()
+                    return self.monitor.start()
                 }
             }
+            guard let self, !self.terminating else { return }
             ModaHUD.shared.show(symbol: "exclamationmark.circle", message: tr("\(child.label) 仍在运行", "\(child.label) is still running"), tone: .warning)
         }
     }

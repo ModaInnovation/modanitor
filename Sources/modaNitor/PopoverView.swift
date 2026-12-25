@@ -23,6 +23,14 @@ enum PopoverTelemetry {
         }
     }
 
+    static func thermalDetail(_ t: ThermalLevel) -> String {
+        switch t {
+        case .nominal: tr("散热良好", "Cool")
+        case .fair: tr("未降速", "No throttling")
+        case .serious, .critical: tr("正在降速", "Throttling")
+        }
+    }
+
     static func memorySummary(_ snapshot: Snapshot) -> (value: String, detail: String, ratio: Double) {
         let value = snapshot.memoryUsed > 0 ? Format.memory(snapshot.memoryUsed) : pressureLabel(snapshot.pressure)
         let ratio = snapshot.memoryUsed > 0 ? min(Double(snapshot.memoryUsed) / max(Double(snapshot.totalMemory), 1), 1)
@@ -98,7 +106,7 @@ private struct LiveMetricsSection: View {
             }
             HStack(spacing: 8) {
                 MetricTile(title: tr("供电", "Power"), symbol: power.symbol, symbolColor: draining ? ModaTheme.warning : ModaTheme.accentText, value: power.value, detail: power.detail)
-                MetricTile(title: tr("温度", "Thermal"), symbol: "thermometer.medium", symbolColor: thermalTint, value: PopoverTelemetry.thermalLabel(snapshot.thermal), detail: snapshot.hot ? tr("正在降速", "Throttling") : tr("散热良好", "Cool"))
+                MetricTile(title: tr("温度", "Thermal"), symbol: "thermometer.medium", symbolColor: thermalTint, value: PopoverTelemetry.thermalLabel(snapshot.thermal), detail: PopoverTelemetry.thermalDetail(snapshot.thermal))
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 12)

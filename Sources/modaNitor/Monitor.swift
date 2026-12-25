@@ -97,6 +97,7 @@ final class Monitor: ObservableObject {
     private var psCache: PSCache?
     private var loop: Task<Void, Never>?
     private var sampling = false
+    private var stopped = false
     var hasPreviousSample: Bool { previous != nil }
     private var isSlowdownActive: Bool {
         log.current != nil || snapshot.flatMap(Diagnosis.slowKind) != nil
@@ -165,7 +166,7 @@ final class Monitor: ObservableObject {
     private func resetOnPowerTransition(finishLog: Bool, restartLoop: Bool) {
         sampleGeneration &+= 1; previous = nil; psCache = nil
         if finishLog, log.finish() { saveLog() }
-        if restartLoop, loop != nil { start() }
+        if restartLoop, !stopped, loop != nil { start() }
     }
 
     var slow: SlowKind? { log.current?.kind }
@@ -175,11 +176,13 @@ final class Monitor: ObservableObject {
     }
 
     func start() {
+        guard !stopped else { return }
         loop?.cancel()
         loop = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
+                guard let self, !self.stopped else { return }
                 let published = await self.tick()
+                guard !Task.isCancelled, !self.stopped else { return }
                 // 第一次读数或唤醒重置后还算不出处理器占用，很快再读一次。
                 let seconds: Double = (!published || self.snapshot == nil) ? 1 : self.isWatched ? 3 : 10
                 try? await Task.sleep(for: .seconds(seconds))
@@ -189,6 +192,10 @@ final class Monitor: ObservableObject {
 
     @discardableResult
     func stop() -> Task<Void, Never>? {
+        stopped = true
+        sampleGeneration &+= 1
+        previous = nil
+        psCache = nil
         loop?.cancel()
         loop = nil
         if log.finish() { saveLog() }
@@ -202,7 +209,7 @@ final class Monitor: ObservableObject {
 
     @discardableResult
     func tick(now: Date = Date()) async -> Bool {
-        guard !sampling else { return false }
+        guard !sampling, !stopped, !Task.isCancelled else { return false }
         sampling = true
         defer { sampling = false }
         let generation = sampleGeneration
@@ -214,7 +221,7 @@ final class Monitor: ObservableObject {
         let (raw, next, refreshedPS) = await Task.detached(priority: .utility) {
             provider(before, watched, slowActive, currentCache, now)
         }.value
-        guard generation == sampleGeneration else { return false }
+        guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
         previous = raw
         let keepCache = isWatched || log.current != nil || Diagnosis.slowKind(next) != nil
         if keepCache {
@@ -226,6 +233,7 @@ final class Monitor: ObservableObject {
         snapshot = next
         feedLog(next)
         await record(next)
+        guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
         onUpdate?()
         return true
     }
