@@ -68,6 +68,7 @@ struct LegendItem: View {
 struct HistoryPage: View {
     @ObservedObject var controller: AppController
     @ObservedObject var monitor: Monitor
+    @ObservedObject var historyClock: HistoryClock
     @AppStorage("historyRange") private var range = HistoryRange.hour
     @AppStorage("usageSort") private var byCPU = false
     @ViewState private var apps: [HistoryApp]?
@@ -84,7 +85,12 @@ struct HistoryPage: View {
             SearchField(text: $controller.query)
             MetricPicker(byCPU: $byCPU)
         }
-        .task(id: "\(range.rawValue)-\(monitor.savedMinute)") { apps = await monitor.historyApps(range) }
+        .task(id: "\(range.rawValue)-\(historyClock.savedMinute)") {
+            let loaded = await monitor.historyApps(range)
+            let paths = loaded.map(\.id)
+            await Task.detached(priority: .utility) { AppIconCache.shared.prewarm(paths) }.value
+            apps = loaded
+        }
 
         if let apps, !apps.isEmpty {
             let sorted = HistorySort.apply(sort, to: apps, byCPU: byCPU)
@@ -115,7 +121,7 @@ struct HistoryPage: View {
                             .padding(.bottom, 8)
                         }
                         if controller.expandedHistory == app.id {
-                            HistoryDetail(app: app, range: range, byCPU: byCPU, monitor: monitor, process: $process)
+                            HistoryDetail(app: app, range: range, byCPU: byCPU, monitor: monitor, historyClock: historyClock, process: $process)
                         }
                     }
                 }
@@ -236,6 +242,7 @@ private struct HistoryDetail: View {
     let range: HistoryRange
     let byCPU: Bool
     @ObservedObject var monitor: Monitor
+    @ObservedObject var historyClock: HistoryClock
     @Binding var process: String
     @ViewState private var points: [HistoryPoint] = []
 
@@ -256,7 +263,7 @@ private struct HistoryDetail: View {
         .padding(12)
         .background(ModaTheme.well, in: RoundedRectangle(cornerRadius: ModaRadius.row, style: .continuous))
         .padding(.bottom, 10)
-        .task(id: "\(range.rawValue)-\(process)-\(monitor.savedMinute)") {
+        .task(id: "\(range.rawValue)-\(process)-\(historyClock.savedMinute)") {
             points = await monitor.historyPoints(app: app.id, process: process, range)
         }
     }

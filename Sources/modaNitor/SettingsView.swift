@@ -64,7 +64,7 @@ struct SettingsView: View {
         ) {
             switch controller.page {
             case .usage: UsagePage(controller: controller, monitor: monitor)
-            case .history: HistoryPage(controller: controller, monitor: monitor)
+            case .history: HistoryPage(controller: controller, monitor: monitor, historyClock: monitor.historyClock)
             case .sleep: SleepPage(controller: controller, monitor: monitor)
             case .power: PowerPage(monitor: monitor)
             case .slowdowns: SlowdownPage(monitor: monitor)
@@ -164,15 +164,33 @@ struct DisclosureChevron: View {
 
 struct AppIcon: View {
     let id: String
+    @ObservedObject private var icons = AppIconCache.shared
 
     var body: some View {
-        // 已经删除的应用取不到图标，用通用符号代替。
-        if id.hasSuffix(".app"), FileManager.default.fileExists(atPath: id) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: id)).resizable().frame(width: 18, height: 18)
-        } else {
-            Image(systemName: id.hasSuffix(".app") ? "app.dashed" : Usage.isSystemPath(id) ? "gearshape" : "terminal")
-                .font(.system(size: 12)).foregroundStyle(ModaTheme.quiet).frame(width: 18, height: 18)
+        Group {
+            // 已经删除的应用取不到图标，用通用符号代替。body 只读内存缓存。
+            if id.hasSuffix(".app"), let image = icons.cachedImage(for: id) {
+                Image(nsImage: image).resizable().frame(width: 18, height: 18)
+            } else {
+                Image(systemName: id.hasSuffix(".app") ? "app.dashed" : Usage.isSystemPath(id) ? "gearshape" : "terminal")
+                    .font(.system(size: 12)).foregroundStyle(ModaTheme.quiet).frame(width: 18, height: 18)
+            }
         }
+        .task(id: id) {
+            guard id.hasSuffix(".app"), !icons.contains(id) else { return }
+            await Task.detached(priority: .utility) { AppIconCache.shared.prewarm([id]) }.value
+        }
+    }
+}
+
+enum UsageInspection {
+    struct Key: Equatable {
+        let appID: String
+        let refreshNonce: Int
+    }
+
+    static func key(appID: String, refreshNonce: Int) -> Key {
+        Key(appID: appID, refreshNonce: refreshNonce)
     }
 }
 
@@ -201,8 +219,7 @@ struct UsagePage: View {
             let matches = visible.compactMap { app in
                 Usage.search(controller.query, name: app.name, id: app.id, processes: app.processes, processName: \.name).map { (app: app, processes: $0) }
             }
-            // 查询运行中的应用较慢，整张表只查一次。
-            let running = NSWorkspace.shared.runningApplications
+            let running = monitor.runningApplications
             HStack {
                 MetricPicker(byCPU: $byCPU)
                 SearchField(text: $controller.query)
@@ -339,14 +356,6 @@ private struct UsageRow: View {
 }
 
 private struct UsageDetail: View {
-    private struct InspectionKey: Equatable {
-        let appID: String
-        let pid: pid_t
-        let started: UInt64
-        let children: [ProcessIdentity]
-        let refreshNonce: Int
-    }
-
     let app: AppUsage
     let processes: [pid_t: ProcessReading]
     let ownerByPID: [pid_t: String]
@@ -355,15 +364,8 @@ private struct UsageDetail: View {
     @ViewState private var devChildren: [AttributedProcess] = []
     @ViewState private var refreshNonce = 0
 
-    private var inspectionKey: InspectionKey {
-        let myUID = getuid()
-        let myPID = getpid()
-        let owned = processes.values.compactMap { process -> ProcessIdentity? in
-            guard ownerByPID[process.pid] == app.id, process.uid == myUID,
-                  process.pid > 1, process.pid != myPID, !Usage.isSystemPath(process.path) else { return nil }
-            return ProcessIdentity(pid: process.pid, started: process.started)
-        }.sorted { ($0.pid, $0.started) < ($1.pid, $1.started) }
-        return InspectionKey(appID: app.id, pid: app.largest.pid, started: app.largest.started, children: owned, refreshNonce: refreshNonce)
+    private var inspectionKey: UsageInspection.Key {
+        UsageInspection.key(appID: app.id, refreshNonce: refreshNonce)
     }
 
     var body: some View {
@@ -511,7 +513,7 @@ struct SleepPage: View {
                 ModaSettingRow(row.app.name, detail: tr("已阻止 \(Format.duration(Date().timeIntervalSince(row.since)))", "Awake for \(Format.duration(Date().timeIntervalSince(row.since)))")) {
                     if row.app.isSystem {
                         Text(tr("系统", "System")).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
-                    } else if Quitter.target(for: row.app) != nil {
+                    } else if Quitter.target(for: row.app, running: monitor.runningApplications) != nil {
                         Button(tr("退出", "Quit")) { controller.quit(row.app) }.buttonStyle(ActionStyle(size: .small))
                     }
                 }
