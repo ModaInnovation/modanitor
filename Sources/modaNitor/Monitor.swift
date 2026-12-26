@@ -62,6 +62,14 @@ final class BundleNameCache: @unchecked Sendable {
     }
 }
 
+/// 历史曲线按分钟刷新。单独发布，避免占用页跟着每分钟的写入重绘。
+@MainActor
+final class HistoryClock: ObservableObject {
+    @Published private(set) var savedMinute = 0
+
+    func mark(_ minute: Int) { savedMinute = minute }
+}
+
 /// 定时读数，并把结果发布给界面。
 @MainActor
 final class Monitor: ObservableObject {
@@ -75,11 +83,15 @@ final class Monitor: ObservableObject {
     private static let dismissedKey = "dismissedFindings"
 
     @Published private(set) var snapshot: Snapshot?
+    /// 只在卡顿开始、原因变化或结束时发布，进行中的每秒读数不打扰占用页。
     @Published private(set) var log: SlowdownLog
     @Published private(set) var maximumCapacity: String?
     @Published private(set) var dismissed: Set<String>
+    let historyClock = HistoryClock()
     /// 最近一次写入历史的分钟，界面据此刷新曲线。
-    @Published private(set) var savedMinute = 0
+    var savedMinute: Int { historyClock.savedMinute }
+    /// 每个采样周期取一次，供退出按钮共用。
+    private(set) var runningApplications: [NSRunningApplication] = []
     var onUpdate: (() -> Void)?
     var onSaveFailure: ((Error) -> Void)?
 
@@ -91,6 +103,8 @@ final class Monitor: ObservableObject {
     private let sampleProvider: SampleProvider
     private nonisolated(unsafe) var sleepObservers: [NSObjectProtocol] = []
     private var sampleGeneration: UInt64 = 0
+    /// 含进行中卡顿的实时记录；`log` 只同步界面需要看到的变化。
+    private var logStorage: SlowdownLog
     private var accumulator = MinuteAccumulator()
     private var powerMinute = 0
     private var previous: RawSample?
@@ -100,7 +114,7 @@ final class Monitor: ObservableObject {
     private var stopped = false
     var hasPreviousSample: Bool { previous != nil }
     private var isSlowdownActive: Bool {
-        log.current != nil || snapshot.flatMap(Diagnosis.slowKind) != nil
+        logStorage.current != nil || snapshot.flatMap(Diagnosis.slowKind) != nil
     }
     /// 界面打开时读得勤一些，平时放慢以省电。
     var isWatched = false {
@@ -150,7 +164,9 @@ final class Monitor: ObservableObject {
                                isWatched: watched, isSlowdownActive: slowActive, psCache: cache, now: now)
         }
         dismissed = Set(defaults.stringArray(forKey: Self.dismissedKey) ?? [])
-        log = SlowdownLog.load(from: logURL)
+        logStorage = SlowdownLog.load(from: logURL)
+        log = logStorage
+        runningApplications = NSWorkspace.shared.runningApplications
         sleepObservers = [
             workspaceNotificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.resetOnPowerTransition(finishLog: true, restartLoop: false) }
@@ -165,11 +181,11 @@ final class Monitor: ObservableObject {
 
     private func resetOnPowerTransition(finishLog: Bool, restartLoop: Bool) {
         sampleGeneration &+= 1; previous = nil; psCache = nil
-        if finishLog, log.finish() { saveLog() }
+        if finishLog, finishLogStorage() { saveLog() }
         if restartLoop, !stopped, loop != nil { start() }
     }
 
-    var slow: SlowKind? { log.current?.kind }
+    var slow: SlowKind? { logStorage.current?.kind }
 
     var report: Report? {
         snapshot.map { Diagnosis.report($0, slow: slow, dismissed: dismissed, performanceCores: performanceCores) }
@@ -198,7 +214,7 @@ final class Monitor: ObservableObject {
         psCache = nil
         loop?.cancel()
         loop = nil
-        if log.finish() { saveLog() }
+        if finishLogStorage() { saveLog() }
         // 不阻塞主线程，把尚未满一分钟的数据交给后台刷盘并由调用方按需等待。
         guard let pending = accumulator.flush() else { return nil }
         let history = self.history
@@ -223,15 +239,20 @@ final class Monitor: ObservableObject {
         }.value
         guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
         previous = raw
-        let keepCache = isWatched || log.current != nil || Diagnosis.slowKind(next) != nil
+        let keepCache = isWatched || logStorage.current != nil || Diagnosis.slowKind(next) != nil
         if keepCache {
             if refreshedPS { psCache = Self.makePSCache(from: raw, at: now) }
         } else {
             psCache = nil
         }
         guard before != nil else { return false }
+        runningApplications = NSWorkspace.shared.runningApplications
+        let iconPaths = next.apps.map(\.id)
+        await Task.detached(priority: .utility) {
+            AppIconCache.shared.prewarm(iconPaths)
+        }.value
         snapshot = next
-        feedLog(next)
+        feedLog(next, at: now)
         await record(next)
         guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
         onUpdate?()
@@ -285,27 +306,50 @@ final class Monitor: ObservableObject {
         bundleNameCache.name(for: path)
     }
 
-    private func feedLog(_ snapshot: Snapshot) {
+    private func feedLog(_ snapshot: Snapshot, at now: Date) {
         let kind = Diagnosis.slowKind(snapshot)
         var usage: [String: Double] = [:]
         if let kind {
             for app in snapshot.apps { usage[app.name, default: 0] += kind == .memory ? Double(app.memory) : app.cores }
         }
-        if log.feed(kind, usage: usage, at: Date()) { saveLog() }
+        let before = logStorage
+        if logStorage.feed(kind, usage: usage, at: now) { saveLog() }
+        if Self.shouldPublishSlowdown(from: before, to: logStorage) { log = logStorage }
+    }
+
+    /// 进行中的卡顿每拍都会改结束时间，界面只需在开始、原因变化或结束时刷新。
+    nonisolated static func shouldPublishSlowdown(from old: SlowdownLog, to new: SlowdownLog) -> Bool {
+        if old.events != new.events { return true }
+        switch (old.current, new.current) {
+        case (nil, nil):
+            return false
+        case (nil, .some), (.some, nil):
+            return true
+        case let (previous?, next?):
+            return previous.start != next.start || previous.kind != next.kind || previous.cause != next.cause
+        }
+    }
+
+    @discardableResult
+    private func finishLogStorage() -> Bool {
+        let finished = logStorage.finish()
+        if finished || log.current != nil { log = logStorage }
+        return finished
     }
 
     private func saveLog() {
-        do { try log.save(to: logURL) } catch { onSaveFailure?(error) }
+        do { try logStorage.save(to: logURL) } catch { onSaveFailure?(error) }
     }
 
     func clearLog() {
-        log.clear()
+        logStorage.clear()
+        log = logStorage
         saveLog()
     }
 
     // MARK: - 历史
 
-    var slowdowns: [Slowdown] { (log.current.map { [$0] } ?? []) + log.events }
+    var slowdowns: [Slowdown] { (logStorage.current.map { [$0] } ?? []) + logStorage.events }
 
     private func record(_ snapshot: Snapshot) async {
         let now = Date(), minute = Int(now.timeIntervalSince1970 / 60)
@@ -318,7 +362,7 @@ final class Monitor: ObservableObject {
             }
             guard let finished else { return }
             try await history.save(finished.minute, finished.rows)
-            savedMinute = finished.minute
+            historyClock.mark(finished.minute)
         } catch { onSaveFailure?(error) }
     }
 

@@ -6,13 +6,19 @@ import SwiftUI
 /// 供电历史：上面看电量，下面看充电器够不够用。两张图时间对齐，悬停时一起显示。
 struct PowerHistory: View {
     @ObservedObject var monitor: Monitor
+    @ObservedObject private var historyClock: HistoryClock
     @AppStorage("powerRange") private var range = HistoryRange.day
     @ViewState private var points: [PowerPoint]?
     @ViewState private var hovered: PowerPoint?
 
+    init(monitor: Monitor) {
+        self.monitor = monitor
+        _historyClock = ObservedObject(wrappedValue: monitor.historyClock)
+    }
+
     var body: some View {
         ModaSegmentedPicker(tr("时间范围", "Range"), selection: $range, options: HistoryRange.allCases) { $0.title }
-            .task(id: "\(range.rawValue)-\(monitor.savedMinute)") { points = await monitor.powerPoints(range) }
+            .task(id: "\(range.rawValue)-\(historyClock.savedMinute)") { points = await monitor.powerPoints(range) }
         ModaSettingsCard {
             if let points, !points.isEmpty {
                 PowerCharts(points: points, range: range, hovered: $hovered).padding(.vertical, 12)
