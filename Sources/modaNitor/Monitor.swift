@@ -98,6 +98,7 @@ final class Monitor: ObservableObject {
     let performanceCores: Int = Int(Sampler.sysctlValue("hw.perflevel0.physicalcpu") as Int32? ?? 0)
     private let defaults: UserDefaults
     private let logURL: URL
+    let logStore: SlowdownLogStore
     private let history: HistoryStore
     private let workspaceNotificationCenter: NotificationCenter
     private let sampleProvider: SampleProvider
@@ -111,6 +112,7 @@ final class Monitor: ObservableObject {
     private var psCache: PSCache?
     private var loop: Task<Void, Never>?
     private var sleeper: Task<Void, Error>?
+    private var logWrite: Task<Void, Never>?
     private var sampling = false
     private var stopped = false
     var hasPreviousSample: Bool { previous != nil }
@@ -164,6 +166,7 @@ final class Monitor: ObservableObject {
         history = HistoryStore(url: historyURL)
         self.defaults = defaults
         self.logURL = logURL
+        logStore = SlowdownLogStore(url: logURL)
         self.workspaceNotificationCenter = workspaceNotificationCenter
         self.sampleProvider = sampleProvider ?? { before, watched, slowActive, cache, now in
             let thermal = ThermalLevel(ProcessInfo.processInfo.thermalState)
@@ -228,6 +231,7 @@ final class Monitor: ObservableObject {
 
     @discardableResult
     func stop() -> Task<Void, Never>? {
+        let firstStop = !stopped
         stopped = true
         sampleGeneration &+= 1
         previous = nil
@@ -237,11 +241,17 @@ final class Monitor: ObservableObject {
         loop?.cancel()
         loop = nil
         if finishLogStorage() { saveLog() }
-        // 不阻塞主线程，把尚未满一分钟的数据交给后台刷盘并由调用方按需等待。
-        guard let pending = accumulator.flush() else { return nil }
+        // 不阻塞主线程，把尚未满一分钟的数据和卡顿记录交给后台刷盘并由调用方按需等待。
+        let pending = accumulator.flush()
+        guard firstStop else { return nil }
         let history = self.history
+        let logWrite = self.logWrite
+        guard pending != nil || logWrite != nil else { return nil }
         return Task.detached(priority: .utility) {
-            try? await history.save(pending.minute, pending.rows)
+            await logWrite?.value
+            if let pending {
+                try? await history.save(pending.minute, pending.rows)
+            }
         }
     }
 
@@ -360,7 +370,18 @@ final class Monitor: ObservableObject {
     }
 
     private func saveLog() {
-        do { try logStorage.save(to: logURL) } catch { onSaveFailure?(error) }
+        let events = logStorage.events
+        let store = logStore
+        let previous = logWrite
+        logWrite = Task { [weak self] in
+            await previous?.value
+            do { try await store.save(events) } catch { self?.onSaveFailure?(error) }
+        }
+    }
+
+    /// 等到已提交的卡顿记录都写完，测试和退出时用来对齐磁盘状态。
+    func flushLog() async {
+        await logWrite?.value
     }
 
     func clearLog() {
