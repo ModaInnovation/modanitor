@@ -96,6 +96,7 @@ final class Monitor: ObservableObject {
     private var previous: RawSample?
     private var psCache: PSCache?
     private var loop: Task<Void, Never>?
+    private var sleeper: Task<Void, Error>?
     private var sampling = false
     private var stopped = false
     var hasPreviousSample: Bool { previous != nil }
@@ -106,8 +107,14 @@ final class Monitor: ObservableObject {
     var isWatched = false {
         didSet {
             if !isWatched && !isSlowdownActive { psCache = nil }
-            if isWatched != oldValue, loop != nil { start() }
+            if isWatched != oldValue { wake() }
         }
+    }
+
+    /// 后台 10 秒轮询给 2 秒容差，方便系统合并唤醒；界面打开时仍保持更勤的读数。
+    nonisolated static func pollTiming(published: Bool, hasSnapshot: Bool, isWatched: Bool) -> (interval: Duration, tolerance: Duration) {
+        if !published || !hasSnapshot { return (.seconds(1), .milliseconds(200)) }
+        return isWatched ? (.seconds(3), .milliseconds(500)) : (.seconds(10), .seconds(2))
     }
 
     nonisolated static func shouldRefreshEstimated(
@@ -177,17 +184,30 @@ final class Monitor: ObservableObject {
 
     func start() {
         guard !stopped else { return }
-        loop?.cancel()
+        if loop != nil {
+            wake()
+            return
+        }
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, !self.stopped else { return }
                 let published = await self.tick()
                 guard !Task.isCancelled, !self.stopped else { return }
                 // 第一次读数或唤醒重置后还算不出处理器占用，很快再读一次。
-                let seconds: Double = (!published || self.snapshot == nil) ? 1 : self.isWatched ? 3 : 10
-                try? await Task.sleep(for: .seconds(seconds))
+                let timing = Self.pollTiming(published: published, hasSnapshot: self.snapshot != nil, isWatched: self.isWatched)
+                let sleep = Task {
+                    try await Task.sleep(for: timing.interval, tolerance: timing.tolerance)
+                }
+                self.sleeper = sleep
+                _ = await sleep.result
+                self.sleeper = nil
             }
         }
+    }
+
+    /// 打断当前等待，让循环马上再读一次，而不拆掉整个轮询任务。
+    private func wake() {
+        sleeper?.cancel()
     }
 
     @discardableResult
@@ -196,6 +216,8 @@ final class Monitor: ObservableObject {
         sampleGeneration &+= 1
         previous = nil
         psCache = nil
+        sleeper?.cancel()
+        sleeper = nil
         loop?.cancel()
         loop = nil
         if log.finish() { saveLog() }
