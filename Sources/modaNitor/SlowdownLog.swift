@@ -84,3 +84,26 @@ struct SlowdownLog: Sendable {
         try JSONEncoder().encode(events).write(to: url, options: .atomic)
     }
 }
+
+/// 卡顿记录的串行写盘。JSON 编码和原子写入都在这个 actor 上完成，主线程只提交快照。
+actor SlowdownLogStore {
+    let url: URL
+    private(set) var completedWrites = 0
+    private(set) var lastWriteWasOnMainThread = false
+    private(set) var lastSavedEvents: [Slowdown] = []
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    func save(_ events: [Slowdown]) throws {
+        lastWriteWasOnMainThread = Thread.isMainThread
+        try SlowdownLog(events: events).save(to: url)
+        completedWrites += 1
+        lastSavedEvents = events
+    }
+
+    func load() -> SlowdownLog {
+        SlowdownLog.load(from: url)
+    }
+}

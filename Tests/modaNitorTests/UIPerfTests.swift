@@ -185,6 +185,7 @@ final class UIPerfTests: XCTestCase {
         XCTAssertNil(monitor.log.current)
         XCTAssertEqual(monitor.log.events.count, 1)
         XCTAssertEqual(logPublishes, 3)
+        await monitor.flushLog()
         _ = watch
     }
 }
