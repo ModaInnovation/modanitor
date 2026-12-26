@@ -20,6 +20,12 @@ extension HistoryRange {
         let style = Date.FormatStyle(locale: ModaLocale.shared.locale)
         return self == .week ? date.formatted(style.month(.defaultDigits).day()) : date.formatted(style.hour().minute())
     }
+
+    /// 7 天聚合变化慢，不必每分钟全量重扫；已显示的结果继续留在屏幕上。
+    func reloadToken(savedMinute: Int, extra: String = "") -> String {
+        let stamp = self == .week ? savedMinute / 10 : savedMinute
+        return extra.isEmpty ? "\(rawValue)-\(stamp)" : "\(rawValue)-\(extra)-\(stamp)"
+    }
 }
 
 extension View {
@@ -85,11 +91,15 @@ struct HistoryPage: View {
             SearchField(text: $controller.query)
             MetricPicker(byCPU: $byCPU)
         }
-        .task(id: "\(range.rawValue)-\(historyClock.savedMinute)") {
-            let loaded = await monitor.historyApps(range)
-            let paths = loaded.map(\.id)
+        .task(id: range.reloadToken(savedMinute: historyClock.savedMinute)) {
+            var next = await monitor.historyApps(range)
+            // 先保住已显示的列表，进程明细查完再替换，避免刷新时闪一下。
+            if apps == nil { apps = next }
+            let paths = next.map(\.id)
             await Task.detached(priority: .utility) { AppIconCache.shared.prewarm(paths) }.value
-            apps = loaded
+            let processes = await monitor.historyProcesses(range)
+            for index in next.indices { next[index].processes = processes[next[index].id] ?? [] }
+            apps = next
         }
 
         if let apps, !apps.isEmpty {
@@ -263,7 +273,7 @@ private struct HistoryDetail: View {
         .padding(12)
         .background(ModaTheme.well, in: RoundedRectangle(cornerRadius: ModaRadius.row, style: .continuous))
         .padding(.bottom, 10)
-        .task(id: "\(range.rawValue)-\(process)-\(historyClock.savedMinute)") {
+        .task(id: range.reloadToken(savedMinute: historyClock.savedMinute, extra: process)) {
             points = await monitor.historyPoints(app: app.id, process: process, range)
         }
     }

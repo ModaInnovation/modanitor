@@ -376,20 +376,36 @@ final class Monitor: ObservableObject {
     private func record(_ snapshot: Snapshot) async {
         let now = Date(), minute = Int(now.timeIntervalSince1970 / 60)
         let finished = accumulator.add(snapshot.apps, at: now)
-        do {
-            // 系统的功耗读数本身就更新得慢，每分钟记一次就够。
-            if minute != powerMinute {
-                powerMinute = minute
-                try await history.savePower(minute, snapshot.power)
-            }
-            guard let finished else { return }
-            try await history.save(finished.minute, finished.rows)
-            historyClock.mark(finished.minute)
-        } catch { onSaveFailure?(error) }
+        // 系统的功耗读数本身就更新得慢，每分钟记一次就够。
+        let writePower = minute != powerMinute
+        if writePower { powerMinute = minute }
+        guard finished != nil || writePower else { return }
+        let history = self.history
+        let power = snapshot.power
+        // 写盘放到后台，避免这一分钟落盘拖住下一轮采样。
+        Task { [weak self] in
+            do {
+                if let finished {
+                    try await history.save(finished.minute, finished.rows,
+                                           powerMinute: writePower ? minute : nil,
+                                           power: writePower ? power : nil)
+                    self?.historyClock.mark(finished.minute)
+                } else if writePower {
+                    try await history.savePower(minute, power)
+                }
+            } catch { self?.onSaveFailure?(error) }
+        }
     }
 
     func historyApps(_ range: HistoryRange) async -> [HistoryApp] {
         await read { try await $0.apps(since: Date() - range.seconds) }
+    }
+
+    func historyProcesses(_ range: HistoryRange) async -> [String: [HistoryProcess]] {
+        do { return try await history.processes(since: Date() - range.seconds) } catch {
+            onSaveFailure?(error)
+            return [:]
+        }
     }
 
     func historyPoints(app: String, process: String, _ range: HistoryRange) async -> [HistoryPoint] {
