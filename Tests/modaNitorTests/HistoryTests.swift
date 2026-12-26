@@ -70,9 +70,11 @@ final class HistoryTests: XCTestCase {
         let points = try await store.points(app: "A", since: start, step: 5)
         XCTAssertEqual(points.map(\.date), [start, start + 300])
         XCTAssertEqual(points[0].memory, 120 * megabyte, accuracy: 1)
-        XCTAssertEqual(a.processes.map(\.id), ["x"])
-        XCTAssertEqual(a.processes.first?.minutes, 10)
-        XCTAssertEqual(all.first { $0.id == "B" }?.processes, [])
+        XCTAssertTrue(a.processes.isEmpty)
+        let processes = try await store.processes(since: start)
+        XCTAssertEqual(processes["A"]?.map(\.id), ["x"])
+        XCTAssertEqual(processes["A"]?.first?.minutes, 10)
+        XCTAssertNil(processes["B"])
         let recent = try await store.apps(since: start + 300)
         XCTAssertEqual(recent.first { $0.id == "A" }?.minutes, 5)
     }
@@ -237,5 +239,103 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(HistoryChart.nearest(to: start + 70, in: points, within: 120)?.date, start + 60)
         XCTAssertNil(HistoryChart.nearest(to: start + 1800, in: points, within: 120))
         XCTAssertNil(HistoryChart.nearest(to: start, in: [HistoryPoint](), within: 120))
+    }
+
+    // MARK: SQLite 读写
+
+    func testPreparedStatementsAreReusedAcrossSaves() async throws {
+        let store = HistoryStore(url: url)
+        let power = PowerState(hasBattery: true, pluggedIn: true, percent: 80, inputWatts: 40, loadWatts: 20)
+        try await store.save(minute, [key("A"): usage(100), key("A", "x"): usage(60)])
+        try await store.savePower(minute, power)
+        let prepared = await store.writerPrepareCount
+        XCTAssertGreaterThan(prepared, 0)
+        try await store.save(minute + 1, [key("A"): usage(110), key("A", "x"): usage(70)])
+        try await store.savePower(minute + 1, power)
+        let reused = await store.writerPrepareCount
+        XCTAssertEqual(reused, prepared)
+        let apps = try await store.apps(since: start)
+        XCTAssertEqual(apps.first?.minutes, 2)
+    }
+
+    func testSampleAndPowerPersistTogetherInOneWrite() async throws {
+        let store = HistoryStore(url: url)
+        let power = PowerState(hasBattery: true, pluggedIn: true, percent: 76, inputWatts: 42, loadWatts: 28)
+        try await store.save(minute, [key("A"): usage(120, cores: 1.5), key("A", "Helper"): usage(40)], powerMinute: minute, power: power)
+        let apps = try await store.apps(since: start)
+        XCTAssertEqual(apps.map(\.id), ["A"])
+        XCTAssertEqual(apps.first?.memory ?? 0, 120 * megabyte, accuracy: 1)
+        XCTAssertTrue(apps.first?.processes.isEmpty ?? false)
+        let processes = try await store.processes(since: start)
+        XCTAssertEqual(processes["A"]?.map(\.id), ["Helper"])
+        let points = try await store.power(since: start, step: 1)
+        XCTAssertEqual(points, [PowerPoint(date: start, percent: 76, pluggedIn: true, inputWatts: 42, loadWatts: 28)])
+    }
+
+    func testAppsQueryFiltersProcessRowsWithoutChangingAverages() async throws {
+        let store = HistoryStore(url: url)
+        // 应用合计与进程行使用不同数值，确认 SQL 过滤后平均、峰值、时长仍按各自曲线计算。
+        for offset in 0..<6 {
+            try await store.save(minute + offset, [
+                key("A"): usage(Double(100 + offset * 10), cores: Double(offset + 1)),
+                key("A", "Helper"): usage(Double(20 + offset), cores: 0.5),
+                key("B"): usage(300, cores: 2),
+            ])
+        }
+        let all = try await store.apps(since: start)
+        XCTAssertEqual(all.map(\.id).sorted(), ["A", "B"])
+        let a = try XCTUnwrap(all.first { $0.id == "A" })
+        XCTAssertEqual(a.memory, 125 * megabyte, accuracy: 1)
+        XCTAssertEqual(a.peakMemory, 150 * megabyte, accuracy: 1)
+        XCTAssertEqual(a.cores, 3.5, accuracy: 0.001)
+        XCTAssertEqual(a.peakCores, 6, accuracy: 0.001)
+        XCTAssertEqual(a.minutes, 6)
+        XCTAssertTrue(a.processes.isEmpty)
+        let processes = try await store.processes(since: start)
+        XCTAssertEqual(processes["A"]?.map(\.id), ["Helper"])
+        XCTAssertEqual(processes["A"]?.first?.memory ?? 0, 22.5 * megabyte, accuracy: 1)
+        XCTAssertEqual(processes["A"]?.first?.peakMemory ?? 0, 25 * megabyte, accuracy: 1)
+        XCTAssertEqual(processes["A"]?.first?.minutes, 6)
+        let recent = try await store.apps(since: start + 180)
+        XCTAssertEqual(recent.first { $0.id == "A" }?.minutes, 3)
+        XCTAssertEqual(recent.first { $0.id == "A" }?.memory ?? 0, 140 * megabyte, accuracy: 1)
+        let recentProcesses = try await store.processes(since: start + 180)
+        XCTAssertEqual(recentProcesses["A"]?.first?.minutes, 3)
+    }
+
+    func testConcurrentReadsAndWritesStayConsistentUnderWAL() async throws {
+        let store = HistoryStore(url: url)
+        try await store.save(minute, [key("A"): usage(100), key("A", "x"): usage(40)])
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for offset in 1...40 {
+                    try await store.save(self.minute + offset, [self.key("A"): self.usage(Double(100 + offset)), self.key("A", "x"): self.usage(40)])
+                    try await store.savePower(self.minute + offset, PowerState(hasBattery: true, pluggedIn: offset.isMultiple(of: 2), percent: 50 + offset, inputWatts: 30, loadWatts: 20))
+                }
+            }
+            group.addTask {
+                for _ in 0..<40 {
+                    let apps = try await store.apps(since: self.start)
+                    XCTAssertFalse(apps.isEmpty)
+                    let processes = try await store.processes(since: self.start)
+                    XCTAssertEqual(processes["A"]?.map(\.id), ["x"])
+                    _ = try await store.points(app: "A", since: self.start, step: 1)
+                    _ = try await store.power(since: self.start, step: 1)
+                }
+            }
+            try await group.waitForAll()
+        }
+        let apps = try await store.apps(since: start)
+        XCTAssertEqual(apps.first { $0.id == "A" }?.minutes, 41)
+        let powerCount = try await store.power(since: start, step: 1).count
+        XCTAssertEqual(powerCount, 40)
+    }
+
+    func testWeekRangeReloadTokenThrottlesMinuteTicks() {
+        XCTAssertEqual(HistoryRange.hour.reloadToken(savedMinute: 100), HistoryRange.hour.reloadToken(savedMinute: 100))
+        XCTAssertNotEqual(HistoryRange.hour.reloadToken(savedMinute: 100), HistoryRange.hour.reloadToken(savedMinute: 101))
+        XCTAssertEqual(HistoryRange.week.reloadToken(savedMinute: 100), HistoryRange.week.reloadToken(savedMinute: 109))
+        XCTAssertNotEqual(HistoryRange.week.reloadToken(savedMinute: 100), HistoryRange.week.reloadToken(savedMinute: 110))
+        XCTAssertNotEqual(HistoryRange.week.reloadToken(savedMinute: 100), HistoryRange.day.reloadToken(savedMinute: 100))
     }
 }

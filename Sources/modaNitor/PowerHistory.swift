@@ -12,7 +12,7 @@ struct PowerHistory: View {
 
     var body: some View {
         ModaSegmentedPicker(tr("时间范围", "Range"), selection: $range, options: HistoryRange.allCases) { $0.title }
-            .task(id: "\(range.rawValue)-\(monitor.savedMinute)") { points = await monitor.powerPoints(range) }
+            .task(id: range.reloadToken(savedMinute: monitor.savedMinute)) { points = await monitor.powerPoints(range) }
         ModaSettingsCard {
             if let points, !points.isEmpty {
                 PowerCharts(points: points, range: range, hovered: $hovered).padding(.vertical, 12)
