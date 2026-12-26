@@ -169,9 +169,12 @@ enum Usage {
             return Double(process.cpuNanos - before.cpuNanos) / elapsed
         }
 
+        var coresByPID: [pid_t: Double] = [:]
+        coresByPID.reserveCapacity(processes.count)
         var members: [String: [ProcessReading]] = [:]
         var owners: [pid_t: String] = [:]
         for process in processes.values {
+            coresByPID[process.pid] = cores(process)
             let leader = processes[process.responsible] ?? process
             let key = outermostBundle(leader.path) ?? leader.path
             members[key, default: []].append(process)
@@ -179,27 +182,48 @@ enum Usage {
         }
 
         let apps = members.map { key, list -> AppUsage in
-            let leaders = list.filter { process in process.responsible == process.pid || processes[process.responsible] == nil }
-                .sorted { $0.pid < $1.pid }
-            let largest = list.max { ($0.memory, $1.pid) < ($1.memory, $0.pid) }!
+            var leaders: [ProcessReading] = []
+            var largest = list[0]
+            var memory: UInt64 = 0
+            var coresTotal = 0.0
+            var vmMemory: UInt64 = 0
+            var estimated = false
+            var buckets: [String: (count: Int, memory: UInt64, cores: Double)] = [:]
+            for process in list {
+                let processCores = coresByPID[process.pid] ?? 0
+                memory += process.memory
+                coresTotal += processCores
+                if baseName(process.path) == vmExecutable { vmMemory += process.memory }
+                if process.estimated { estimated = true }
+                if (process.memory, process.pid) > (largest.memory, largest.pid) { largest = process }
+                if process.responsible == process.pid || processes[process.responsible] == nil {
+                    leaders.append(process)
+                }
+                let name = processName(process.path)
+                var bucket = buckets[name] ?? (0, 0, 0)
+                bucket.count += 1
+                bucket.memory += process.memory
+                bucket.cores += processCores
+                buckets[name] = bucket
+            }
+            leaders.sort { $0.pid < $1.pid }
             let bundle = outermostBundle(key + "/")
-            let leader = leaders.first ?? largest
+            // 脚本名要读 KERN_PROCARGS2，留给展开详情时的 Usage.chain，避免每 tick 扫一遍命令行。
             return AppUsage(
                 id: key,
-                name: bundle.flatMap(bundleName) ?? (bundle == nil && leaders.count == 1
-                    ? displayName(path: key, arguments: arguments(leader.pid)) : baseName(key)),
+                name: bundle.flatMap(bundleName) ?? baseName(key),
                 bundlePath: bundle,
                 leaders: leaders,
                 count: list.count,
-                memory: list.reduce(0) { $0 + $1.memory },
-                cores: list.reduce(0) { $0 + cores($1) },
-                vmMemory: list.filter { baseName($0.path) == vmExecutable }.reduce(0) { $0 + $1.memory },
+                memory: memory,
+                cores: coresTotal,
+                vmMemory: vmMemory,
                 largest: largest,
-                processes: Dictionary(grouping: list) { processName($0.path) }.map { name, same in
-                    ProcessUsage(name: name, count: same.count, memory: same.reduce(0) { $0 + $1.memory }, cores: same.reduce(0) { $0 + cores($1) })
+                processes: buckets.map { name, bucket in
+                    ProcessUsage(name: name, count: bucket.count, memory: bucket.memory, cores: bucket.cores)
                 },
                 isSystem: isSystemPath(key),
-                estimated: list.contains(where: \.estimated)
+                estimated: estimated
             )
         }
         return (apps, owners)
