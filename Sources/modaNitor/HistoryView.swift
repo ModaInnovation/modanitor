@@ -74,6 +74,7 @@ struct LegendItem: View {
 struct HistoryPage: View {
     @ObservedObject var controller: AppController
     @ObservedObject var monitor: Monitor
+    @ObservedObject var historyClock: HistoryClock
     @AppStorage("historyRange") private var range = HistoryRange.hour
     @AppStorage("usageSort") private var byCPU = false
     @ViewState private var apps: [HistoryApp]?
@@ -90,10 +91,12 @@ struct HistoryPage: View {
             SearchField(text: $controller.query)
             MetricPicker(byCPU: $byCPU)
         }
-        .task(id: range.reloadToken(savedMinute: monitor.savedMinute)) {
+        .task(id: range.reloadToken(savedMinute: historyClock.savedMinute)) {
             var next = await monitor.historyApps(range)
             // 先保住已显示的列表，进程明细查完再替换，避免刷新时闪一下。
             if apps == nil { apps = next }
+            let paths = next.map(\.id)
+            await Task.detached(priority: .utility) { AppIconCache.shared.prewarm(paths) }.value
             let processes = await monitor.historyProcesses(range)
             for index in next.indices { next[index].processes = processes[next[index].id] ?? [] }
             apps = next
@@ -128,7 +131,7 @@ struct HistoryPage: View {
                             .padding(.bottom, 8)
                         }
                         if controller.expandedHistory == app.id {
-                            HistoryDetail(app: app, range: range, byCPU: byCPU, monitor: monitor, process: $process)
+                            HistoryDetail(app: app, range: range, byCPU: byCPU, monitor: monitor, historyClock: historyClock, process: $process)
                         }
                     }
                 }
@@ -249,6 +252,7 @@ private struct HistoryDetail: View {
     let range: HistoryRange
     let byCPU: Bool
     @ObservedObject var monitor: Monitor
+    @ObservedObject var historyClock: HistoryClock
     @Binding var process: String
     @ViewState private var points: [HistoryPoint] = []
 
@@ -269,7 +273,7 @@ private struct HistoryDetail: View {
         .padding(12)
         .background(ModaTheme.well, in: RoundedRectangle(cornerRadius: ModaRadius.row, style: .continuous))
         .padding(.bottom, 10)
-        .task(id: range.reloadToken(savedMinute: monitor.savedMinute, extra: process)) {
+        .task(id: range.reloadToken(savedMinute: historyClock.savedMinute, extra: process)) {
             points = await monitor.historyPoints(app: app.id, process: process, range)
         }
     }

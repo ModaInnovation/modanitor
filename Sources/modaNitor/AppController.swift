@@ -9,6 +9,12 @@ import SwiftUI
 enum MenuBarReadout {
     static let defaultsKey = "showMenuBarReadout"
 
+    struct Presentation: Equatable {
+        var title: String
+        var toolTip: String
+        var accessibilityLabel: String
+    }
+
     static func title(snapshot: Snapshot?, report: Report?, enabled: Bool) -> String {
         if report?.slow != nil { return tr("变慢", "Slow") }
         guard enabled, let snapshot else { return "" }
@@ -16,6 +22,18 @@ enum MenuBarReadout {
         guard snapshot.memoryUsed > 0 else { return "\(cpu)%" }
         let gb = max(1, Int((Double(snapshot.memoryUsed) / Double(1 << 30)).rounded()))
         return "\(cpu)% · \(gb)G"
+    }
+
+    static func presentation(snapshot: Snapshot?, report: Report, enabled: Bool) -> Presentation {
+        Presentation(
+            title: title(snapshot: snapshot, report: report, enabled: enabled),
+            toolTip: "modaNitor · \(report.title)",
+            accessibilityLabel: "modaNitor, \(report.title)"
+        )
+    }
+
+    static func needsUpdate(previous: Presentation?, next: Presentation) -> Bool {
+        previous != next
     }
 }
 
@@ -61,6 +79,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     private var window: ModaSettingsWindow?
     private var windowOpen = false
     private var terminating = false
+    private var lastMenuBarPresentation: MenuBarReadout.Presentation?
 
     init(monitor: Monitor, defaults: UserDefaults = .standard) {
         self.monitor = monitor
@@ -126,10 +145,14 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     @objc private func refresh() {
         window?.title = page.title
         guard let report = monitor.report else { return }
-        let button = status?.button
-        button?.title = MenuBarReadout.title(snapshot: monitor.snapshot, report: report, enabled: showMenuBarReadout)
-        button?.toolTip = "modaNitor · \(report.title)"
-        button?.setAccessibilityLabel("modaNitor, \(report.title)")
+        let next = MenuBarReadout.presentation(snapshot: monitor.snapshot, report: report, enabled: showMenuBarReadout)
+        if MenuBarReadout.needsUpdate(previous: lastMenuBarPresentation, next: next) {
+            let button = status?.button
+            button?.title = next.title
+            button?.toolTip = next.toolTip
+            button?.setAccessibilityLabel(next.accessibilityLabel)
+            lastMenuBarPresentation = next
+        }
         notifications.update(with: report)
     }
 

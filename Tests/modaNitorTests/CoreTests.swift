@@ -774,6 +774,49 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(argumentCalls, [10])
     }
 
+    func testUnbundledCLIGroupingSkipsArguments() throws {
+        let raw = sample([process(10, "/opt/homebrew/bin/node", memory: 200 << 20)])
+        var argumentCalls: [pid_t] = []
+        let grouped = Usage.group(raw, since: nil, arguments: { pid in
+            argumentCalls.append(pid)
+            return ["node", "/x/server.js"]
+        })
+        XCTAssertTrue(argumentCalls.isEmpty)
+        let app = try XCTUnwrap(grouped.apps.first)
+        XCTAssertEqual(app.id, "/opt/homebrew/bin/node")
+        XCTAssertEqual(app.name, "node")
+        let chain = Usage.chain(for: app, in: raw.processes) { pid in
+            argumentCalls.append(pid)
+            return ["node", "/x/server.js"]
+        }
+        XCTAssertEqual(chain, ["server.js"])
+        XCTAssertEqual(argumentCalls, [10])
+    }
+
+    func testGroupingKeepsAppAndProcessTotalsAligned() throws {
+        let before = sample([
+            process(10, "/Applications/A.app/Contents/MacOS/A", cpu: 0, memory: 100 << 20),
+            process(11, "/Applications/A.app/Contents/MacOS/Helper", owner: 10, cpu: 0, memory: 80 << 20),
+            process(12, "/Applications/A.app/Contents/MacOS/Helper", owner: 10, cpu: 0, memory: 40 << 20),
+        ])
+        let after = sample([
+            process(10, "/Applications/A.app/Contents/MacOS/A", cpu: 2_000_000_000, memory: 120 << 20),
+            process(11, "/Applications/A.app/Contents/MacOS/Helper", owner: 10, cpu: 1_000_000_000, memory: 90 << 20),
+            process(12, "/Applications/A.app/Contents/MacOS/Helper", owner: 10, cpu: 1_000_000_000, memory: 50 << 20),
+        ], at: 2)
+        let app = try XCTUnwrap(Usage.group(after, since: before, arguments: { _ in [] }).apps.first)
+        XCTAssertEqual(app.memory, (120 + 90 + 50) << 20)
+        XCTAssertEqual(app.cores, 2, accuracy: 0.001)
+        XCTAssertEqual(app.count, 3)
+        XCTAssertEqual(app.processes.reduce(UInt64(0)) { $0 + $1.memory }, app.memory)
+        XCTAssertEqual(app.processes.reduce(0.0) { $0 + $1.cores }, app.cores, accuracy: 0.001)
+        let helper = try XCTUnwrap(app.processes.first { $0.name == "Helper" })
+        XCTAssertEqual(helper.count, 2)
+        XCTAssertEqual(helper.memory, (90 + 50) << 20)
+        XCTAssertEqual(helper.cores, 1, accuracy: 0.001)
+        XCTAssertEqual(app.largest.pid, 10)
+    }
+
     @MainActor func testMonitorSleepWakeClearsPreviousAndPreventsPostWakeSpike() async {
         let suite = "modaNitorTests.\(UUID().uuidString)", defaults = UserDefaults(suiteName: suite)!
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -987,6 +1030,30 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(MenuBarReadout.title(snapshot: snap, report: slow, enabled: true), "Slow"); XCTAssertEqual(PopoverTelemetry.thermalLabel(.nominal), "Nominal")
         XCTAssertEqual(PopoverTelemetry.thermalDetail(.nominal), "Cool"); XCTAssertEqual(PopoverTelemetry.thermalDetail(.fair), "No throttling"); XCTAssertEqual(PopoverTelemetry.thermalDetail(.serious), "Throttling")
         XCTAssertEqual(PopoverTelemetry.memorySummary(snap).detail, "Swap 1.0 GB")
+
+        let hidden = MenuBarReadout.presentation(snapshot: snap, report: calm, enabled: false)
+        XCTAssertEqual(hidden.title, "")
+        XCTAssertTrue(MenuBarReadout.needsUpdate(previous: nil, next: hidden))
+        XCTAssertFalse(MenuBarReadout.needsUpdate(previous: hidden, next: hidden))
+        let visible = MenuBarReadout.presentation(snapshot: snap, report: calm, enabled: true)
+        XCTAssertEqual(visible.title, "25% · 16G")
+        XCTAssertTrue(MenuBarReadout.needsUpdate(previous: hidden, next: visible))
+        XCTAssertFalse(MenuBarReadout.needsUpdate(previous: visible, next: visible))
+        let slowPresentation = MenuBarReadout.presentation(snapshot: snap, report: slow, enabled: false)
+        XCTAssertEqual(slowPresentation.title, "Slow")
+        XCTAssertTrue(MenuBarReadout.needsUpdate(previous: hidden, next: slowPresentation))
+    }
+
+    func testPollTimingUsesBackgroundLeeway() {
+        let warmup = Monitor.pollTiming(published: false, hasSnapshot: false, isWatched: false)
+        XCTAssertEqual(warmup.interval, .seconds(1))
+        XCTAssertEqual(warmup.tolerance, .milliseconds(200))
+        let watched = Monitor.pollTiming(published: true, hasSnapshot: true, isWatched: true)
+        XCTAssertEqual(watched.interval, .seconds(3))
+        XCTAssertEqual(watched.tolerance, .milliseconds(500))
+        let idle = Monitor.pollTiming(published: true, hasSnapshot: true, isWatched: false)
+        XCTAssertEqual(idle.interval, .seconds(10))
+        XCTAssertEqual(idle.tolerance, .seconds(2))
     }
 
     @MainActor private func waitUntil(_ condition: @escaping @MainActor () -> Bool) async {

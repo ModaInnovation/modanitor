@@ -67,7 +67,7 @@ struct PopoverView: View {
                 .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16).padding(.vertical, 13)
                 ForEach(report.findings) { finding in
                     ModaSettingsDivider()
-                    FindingRow(finding: finding, monitor: monitor, actions: actions)
+                    FindingRow(finding: finding, monitor: monitor, running: monitor.runningApplications, actions: actions)
                 }
                 if let snapshot = monitor.snapshot {
                     ModaSettingsDivider()
@@ -167,6 +167,7 @@ private struct TopAppsSection: View {
 private struct FindingRow: View {
     let finding: Finding
     @ObservedObject var monitor: Monitor
+    let running: [NSRunningApplication]
     let actions: AppActions
 
     private var color: Color {
@@ -179,7 +180,7 @@ private struct FindingRow: View {
 
     private var quitApp: AppUsage? {
         guard let id = finding.quitID, let app = monitor.snapshot?.apps.first(where: { $0.id == id }),
-              Quitter.target(for: app) != nil else { return nil }
+              Quitter.target(for: app, running: running) != nil else { return nil }
         return app
     }
 
