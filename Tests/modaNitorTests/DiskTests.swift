@@ -12,7 +12,7 @@ final class DiskTests: XCTestCase {
 
     private func reading(_ pid: pid_t, _ read: UInt64, _ written: UInt64, started: UInt64 = 1) -> ProcessReading {
         ProcessReading(pid: pid, ppid: 1, uid: 501, started: started, path: pid == 10 ? "/Demo.app/bin/Demo" : "/bin/Helper",
-                       responsible: pid == 30 ? 30 : 10, cpuNanos: 0, memory: 0, disk: DiskCounters(read: read, written: written))
+                       responsible: pid == 30 ? 30 : 10, cpuNanos: 0, memory: 100 << 20, disk: DiskCounters(read: read, written: written))
     }
 
     private func interval(_ before: RawSample?, _ now: RawSample, at date: Date) -> DiskInterval {
@@ -73,6 +73,28 @@ final class DiskTests: XCTestCase {
         XCTAssertTrue(disk.recent.isEmpty)
         XCTAssertEqual(disk.flush()?.seconds, 4)
         XCTAssertNil(disk.flush())
+    }
+
+    @MainActor func testLiveChartBreaksOnMissingReadingsAndKeepsMeasuredZero() throws {
+        var disk = DiskActivity()
+        var before = sample([reading(10, 0, 0), reading(30, 0, 0)])
+        let fallback = ProcessReading(pid: 10, ppid: 1, uid: 501, started: 1, path: "/Demo.app/bin/Demo",
+                                      responsible: 10, cpuNanos: 0, memory: 0, source: .taskInfo)
+        for (index, event) in [reading(10, 0, 300), fallback, reading(10, 0, 900), reading(10, 0, 900)].enumerated() {
+            let time = Double(index + 1) * 3
+            let next = sample([event, reading(30, 0, 0)], at: time)
+            _ = disk.record(interval(before, next, at: start + time), restored: nil)
+            let report = DiskReport(total: disk.today, buckets: disk.recent, end: start + time)
+            let app = try XCTUnwrap(DiskApp.ranked(report, measured: disk.measured, names: [:], query: "",
+                                                   column: .writeRate, ascending: false).first)
+            for process in [nil, app.processes.first?.id] {
+                let points = DiskChart(report: report, range: .live, app: app, process: process).series
+                XCTAssertEqual(points.last { $0.date == report.end }?.rate, app.amounts.rate)
+                XCTAssertEqual(points.map(\.rate.written), index == 3 ? [100, 0] : [100])
+                XCTAssertEqual(points.map(\.segment), index == 3 ? [0, 1] : [0])
+            }
+            before = next
+        }
     }
 
     func testOpeningPreviousStorePreservesExistingUsageAndPower() async throws {
@@ -158,5 +180,90 @@ final class DiskTests: XCTestCase {
         let empty = try await store.disk(since: start, until: start + 60, step: 1)
         XCTAssertTrue(empty.buckets.isEmpty)
         XCTAssertTrue(second.disk.today.bytes.isEmpty)
+    }
+
+    @MainActor private func writer(battery: Bool = false) -> Monitor {
+        Monitor(defaults: .standard, logURL: folder.appendingPathComponent("log"), historyURL: url,
+                workspaceNotificationCenter: NotificationCenter()) { before, _, _, _, now in
+            let time = now.timeIntervalSince(self.start)
+            let raw = sample([self.reading(10, 0, UInt64(time) * 100)], at: time)
+            let group = Usage.group(raw, since: before)
+            let power = PowerState(hasBattery: battery, pluggedIn: false, percent: 80, inputWatts: nil, loadWatts: nil)
+            return (raw, snapshot(group.apps, owners: group.ownerByPID, power: power), false)
+        }
+    }
+
+    @MainActor func testLockedBatchRetriesOnceWithoutRepeatingNextMinute() async throws {
+        let monitor = writer()
+        for t in [50.0, 55] { await monitor.tick(now: start + t) }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        var failures = 0
+        monitor.onSaveFailure = { _ in
+            failures += 1
+            XCTAssertEqual(sqlite3_exec(db, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        }
+        for t in [65.0, 68] { await monitor.tick(now: start + t) }
+        await monitor.stop()?.value
+        let saved = try await HistoryStore(url: url).disk(since: start, until: start + 120, step: 1)
+        XCTAssertEqual(failures, 1)
+        XCTAssertEqual(saved.total.bytes.values.first?.written, 1800)
+        XCTAssertEqual(saved.buckets.map(\.seconds), [10, 8])
+    }
+
+    @MainActor func testRestoreRetryAndFailedClearKeepPendingBytes() async throws {
+        let key = DiskProcess(app: "/Demo.app", name: "Demo", identity: ProcessIdentity(pid: 10, started: 1))
+        let seed = DiskBucket(date: start, seconds: 10, bytes: [key: DiskBytes(written: 1000)])
+        try await HistoryStore(url: url).save(30_000_000, [:], powerMinute: nil, power: nil, disk: [seed])
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE", nil, nil, nil), SQLITE_OK)
+        let monitor = writer()
+        var errors: [String] = []
+        monitor.onSaveFailure = { errors.append(String(describing: $0)) }
+        for t in [20.0, 25] { await monitor.tick(now: start + t) }
+        XCTAssertEqual(sqlite3_close(db), SQLITE_OK)
+        XCTAssertFalse(errors.isEmpty)
+        await monitor.tick(now: start + 30)
+        XCTAssertEqual(monitor.disk.today.bytes.values.first?.written, 2000)
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, """
+            CREATE TRIGGER fail BEFORE DELETE ON disk_sample BEGIN SELECT RAISE(ABORT, 'clear'); END;
+            """, nil, nil, nil), SQLITE_OK)
+        await monitor.clearHistory()
+        XCTAssertEqual(errors.last, "clear")
+        for t in [40.0, 55, 65] { await monitor.tick(now: start + t) }
+        await monitor.stop()?.value
+        let saved = try await HistoryStore(url: url).disk(since: start, until: start + 120, step: 1)
+        XCTAssertEqual(saved.total.bytes.values.first?.written, 5500)
+        XCTAssertEqual(saved.total.bytes, monitor.disk.today.bytes)
+    }
+
+    @MainActor func testDiskInsertFailureReportsAtExitAndPreservesOtherHistory() async throws {
+        let monitor = writer(battery: true)
+        for t in [50.0, 55] { await monitor.tick(now: start + t) }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, """
+            CREATE TRIGGER fail BEFORE INSERT ON disk_sample WHEN NEW.minute = 30000001
+            BEGIN SELECT RAISE(ABORT, 'disk'); END;
+            """, nil, nil, nil), SQLITE_OK)
+        var errors: [String] = []
+        monitor.onSaveFailure = { errors.append(String(describing: $0)) }
+        await monitor.tick(now: start + 65)
+        await monitor.stop()?.value
+        let store = HistoryStore(url: url)
+        let usage = try await store.points(app: "/Demo.app", since: start, step: 1)
+        let power = try await store.power(since: start, step: 1)
+        let saved = try await store.disk(since: start, until: start + 120, step: 1)
+        XCTAssertEqual(errors.last, "disk")
+        XCTAssertEqual(usage.count, 2)
+        XCTAssertEqual(power.count, 2)
+        XCTAssertEqual(saved.total.bytes.values.first?.written, 1000)
+        XCTAssertEqual(saved.total.seconds, 10)
     }
 }

@@ -176,6 +176,15 @@ struct MinuteAccumulator: Sendable {
     }
 }
 
+struct HistoryBatch: Sendable {
+    let minute: Int
+    var rows: [SeriesKey: MinuteUsage] = [:]
+    var powerMinute: Int?
+    var power: PowerState?
+    var disk: [DiskBucket] = []
+    var failures = 0
+}
+
 /// 占用和供电保留 7 天，磁盘活动保留 30 天。聚合走只读连接，避免堵住每分钟落盘。
 actor HistoryStore {
     struct Failure: Error, CustomStringConvertible {
@@ -207,19 +216,40 @@ actor HistoryStore {
         try save(minute, rows, powerMinute: nil, power: nil)
     }
 
-    /// 把这一分钟的占用和供电写进同一个事务，减少两次 autocommit。
     func save(_ minute: Int, _ rows: [SeriesKey: MinuteUsage], powerMinute: Int?, power: PowerState?,
               disk: [DiskBucket] = []) throws {
+        let batch = HistoryBatch(minute: minute, rows: rows, powerMinute: powerMinute, power: power, disk: disk)
+        if let error = try save([batch]).error { throw error }
+    }
+
+    /// 全部回滚时抛错。提交后只返回未写入的磁盘增量，避免重放已提交的读写量。
+    func save(_ batches: [HistoryBatch]) throws -> (pending: [HistoryBatch], error: Error?) {
         try open()
         try writer.exec("BEGIN IMMEDIATE")
+        var pending: [HistoryBatch] = []
+        var diskError: Error?
         do {
-            try write(rows, minute: minute)
-            for bucket in disk { try writeDisk(bucket) }
-            if let powerMinute, let power { try writePower(powerMinute, power) }
-            try pruneIfNeeded(minute)
+            for batch in batches {
+                try write(batch.rows, minute: batch.minute)
+                if let minute = batch.powerMinute, let power = batch.power { try writePower(minute, power) }
+                if !batch.disk.isEmpty {
+                    try writer.exec("SAVEPOINT disk")
+                    do {
+                        for bucket in batch.disk { try writeDisk(bucket) }
+                    } catch {
+                        try writer.exec("ROLLBACK TO disk")
+                        pending.append(HistoryBatch(minute: batch.minute, disk: batch.disk, failures: batch.failures))
+                        diskError = error
+                    }
+                    try writer.exec("RELEASE disk")
+                }
+                try pruneIfNeeded(batch.minute)
+            }
             try writer.exec("COMMIT")
+            return (pending, diskError)
         } catch {
             ids = [:]
+            lastPrune = 0
             try? writer.exec("ROLLBACK")
             throw error
         }
@@ -231,7 +261,9 @@ actor HistoryStore {
         try writePower(minute, power)
     }
 
-    func clear() async throws {
+    /// 删除事务失败才抛错。提交后的空间回收失败单独报告，调用方仍须丢弃旧缓存。
+    @discardableResult
+    func clear() async throws -> Error? {
         try open()
         await reader.close()
         ids = [:]
@@ -250,7 +282,7 @@ actor HistoryStore {
             try? writer.exec("ROLLBACK")
             throw error
         }
-        try writer.run("VACUUM")
+        do { try writer.run("VACUUM"); return nil } catch { return error }
     }
 
     // MARK: 查询（只读连接，不占用写入 actor）
@@ -374,7 +406,8 @@ actor HistoryStore {
             // 每分钟只写一次，用 WAL 减少写盘。
             try writer.exec("PRAGMA journal_mode = WAL")
             try writer.exec("PRAGMA synchronous = NORMAL")
-            try writer.exec("PRAGMA busy_timeout = 3000")
+            // 退出最多等两秒，给在途事务和最后刷盘各留两次尝试的时间。
+            try writer.exec("PRAGMA busy_timeout = 350")
             try writer.exec("CREATE TABLE IF NOT EXISTS series (id INTEGER PRIMARY KEY, app TEXT NOT NULL, process TEXT NOT NULL, name TEXT NOT NULL, UNIQUE (app, process))")
             try writer.exec("""
                 CREATE TABLE IF NOT EXISTS sample (series INTEGER NOT NULL, minute INTEGER NOT NULL, memory INTEGER NOT NULL, peak_memory INTEGER NOT NULL,

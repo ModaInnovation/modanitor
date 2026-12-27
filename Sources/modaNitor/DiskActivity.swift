@@ -36,6 +36,8 @@ struct DiskBucket: Sendable {
     let date: Date
     var seconds: Double = 0
     var bytes: [DiskProcess: DiskBytes] = [:]
+    /// 仅实时点保留可比较的身份，区分进程空闲与缺测。
+    var measured: Set<ProcessIdentity>?
 
     mutating func add(_ other: Self) {
         seconds += other.seconds
@@ -47,6 +49,14 @@ struct DiskBucket: Sendable {
         return bytes.reduce(into: DiskBytes()) { total, row in
             if app == nil || row.key.app == app { total = total + row.value }
         }
+    }
+
+    func rate(app: DiskApp?, process: DiskProcess?) -> DiskBytes? {
+        if let measured {
+            if let process, !measured.contains(process.identity) { return nil }
+            if let app, !app.processes.contains(where: { measured.contains($0.id.identity) }) { return nil }
+        }
+        return sum(app: app?.id, process: process).perSecond(seconds)
     }
 
     /// 按跨分钟的时间占比分摊，跨零点也只把属于今天的部分计入今日累计。
@@ -98,11 +108,10 @@ struct DiskReport: Sendable {
 struct DiskActivity {
     private(set) var today = DiskBucket(date: .distantPast)
     private(set) var recent: [DiskBucket] = []
-    private(set) var measured: Set<ProcessIdentity> = []
-    private var pending: DiskBucket?
+    var measured: Set<ProcessIdentity> { recent.last?.measured ?? [] }
+    private(set) var pending: DiskBucket?
 
     mutating func pause() {
-        measured = []
         recent = []
     }
 
@@ -118,10 +127,11 @@ struct DiskActivity {
         let minute = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970 / 60) * 60)
         var finished: [DiskBucket] = []
         if pending?.date != minute, let old = flush() { finished.append(old) }
-        measured = interval.measured
         if current.seconds > 0 {
             recent.removeAll { $0.date < now - HistoryRange.live.seconds }
-            recent.append(current)
+            var point = current
+            point.measured = interval.measured
+            recent.append(point)
             if now - current.seconds < minute {
                 let earlier = current.split(at: minute)
                 if finished.first?.date == earlier.date { finished[0].add(earlier) }

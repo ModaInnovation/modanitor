@@ -181,14 +181,14 @@ struct DiskPage: View {
     }
 }
 
-private struct DiskPoint: TimelinePoint, Identifiable {
+struct DiskPoint: TimelinePoint, Identifiable {
     let date: Date
     let rate: DiskBytes
     var segment = 0
     var id: Date { date }
 }
 
-private struct DiskChart: View {
+struct DiskChart: View {
     let range: HistoryRange
     let end: Date
     let seconds: Double
@@ -205,13 +205,18 @@ private struct DiskChart: View {
         total = report.total.sum(app: app?.id, process: process)
         title = process?.label ?? app?.name ?? tr("全部应用", "All apps")
         var result: [DiskPoint] = []
+        var missing = false
         for bucket in report.buckets {
-            let rate = bucket.sum(app: app?.id, process: process).perSecond(bucket.seconds)
+            guard let rate = bucket.rate(app: app, process: process) else {
+                missing = true
+                continue
+            }
             var point = DiskPoint(date: bucket.date, rate: rate)
             if let last = result.last {
                 let gap = range == .live ? bucket.seconds + 1 : Double(range.step * 60)
-                point.segment = last.segment + (point.date.timeIntervalSince(last.date) > gap ? 1 : 0)
+                point.segment = last.segment + (missing || point.date.timeIntervalSince(last.date) > gap ? 1 : 0)
             }
+            missing = false
             result.append(point)
         }
         series = result

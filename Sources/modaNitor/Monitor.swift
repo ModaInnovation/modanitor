@@ -109,6 +109,8 @@ final class Monitor: ObservableObject {
     private var accumulator = MinuteAccumulator()
     private(set) var disk = DiskActivity()
     private var historyWrite: Task<Void, Never>?
+    private var pendingHistory: [HistoryBatch] = []
+    private var restoredDay: Date?
     private var clearingHistory = false
     private var powerMinute = 0
     private var previous: RawSample?
@@ -248,20 +250,20 @@ final class Monitor: ObservableObject {
         if finishLogStorage() { saveLog() }
         // 不阻塞主线程，把尚未满一分钟的数据和卡顿记录交给后台刷盘并由调用方按需等待。
         guard firstStop else { return nil }
-        let pending = accumulator.flush()
-        let pendingDisk = disk.flush()
-        let history = self.history
-        let logWrite = self.logWrite
-        let historyWrite = self.historyWrite
-        guard pending != nil || pendingDisk != nil || logWrite != nil || historyWrite != nil else { return nil }
-        return Task.detached(priority: .utility) {
-            await logWrite?.value
-            await historyWrite?.value
+        let prior = historyWrite
+        guard accumulator.minute != nil || disk.pending != nil || logWrite != nil || prior != nil else { return nil }
+        historyWrite = Task {
+            // 正在清空时，等删除事务确定提交或回滚后再接手剩余数据。
+            await prior?.value
+            let pending = accumulator.flush()
+            let pendingDisk = disk.flush()
             if let minute = pending?.minute ?? pendingDisk.map({ Int($0.date.timeIntervalSince1970 / 60) }) {
-                try? await history.save(minute, pending?.rows ?? [:], powerMinute: nil, power: nil,
-                                        disk: pendingDisk.map { [$0] } ?? [])
+                pendingHistory.append(HistoryBatch(minute: minute, rows: pending?.rows ?? [:], disk: pendingDisk.map { [$0] } ?? []))
             }
+            await persistHistory()
+            await logWrite?.value
         }
+        return historyWrite
     }
 
     @discardableResult
@@ -282,27 +284,29 @@ final class Monitor: ObservableObject {
             return (raw, next, refreshed, interval)
         }.value
         guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
-        previous = raw
-        previousDate = now
         let keepCache = isWatched || logStorage.current != nil || Diagnosis.slowKind(next) != nil
         if keepCache {
             if refreshedPS { psCache = Self.makePSCache(from: raw, at: now) }
         } else {
             psCache = nil
         }
-        guard before != nil else { return false }
+        guard before != nil else {
+            previous = raw
+            previousDate = now
+            return false
+        }
         runningApplications = NSWorkspace.shared.runningApplications
         let iconPaths = next.apps.map(\.id)
         await Task.detached(priority: .utility) {
             AppIconCache.shared.prewarm(iconPaths)
         }.value
         let day = Calendar.current.startOfDay(for: now)
-        var restored: DiskBucket?
-        if disk.today.date != day {
-            // 同一分钟重启时也要纳入前一次退出已刷盘的部分，只在本地日期变化时读一次。
-            restored = await diskReport(since: day, until: now + 60, step: HistoryRange.month.step).total
-        }
+        var restored = restoredDay == day ? nil : await restoreDisk(since: day, now: now)
         guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
+        previous = raw
+        previousDate = now
+        if restored != nil { restoredDay = day }
+        if disk.today.date != day, restored == nil { restored = DiskBucket(date: day) }
         let finishedDisk = disk.record(interval, restored: restored)
         snapshot = next
         feedLog(next, at: now)
@@ -419,26 +423,48 @@ final class Monitor: ObservableObject {
         let minute = Int(now.timeIntervalSince1970 / 60)
         let finished = accumulator.add(snapshot.apps, at: now)
         // 系统的功耗读数本身就更新得慢，每分钟记一次就够。
-        let writePower = minute != powerMinute
-        if writePower { powerMinute = minute }
+        let writePower = minute != powerMinute && snapshot.power.hasBattery && snapshot.power.percent != nil
+        powerMinute = minute
         guard finished != nil || writePower || !disk.isEmpty else { return }
-        let history = self.history
-        let power = snapshot.power
+        let batch = HistoryBatch(minute: finished?.minute ?? (disk.isEmpty ? minute : minute - 1), rows: finished?.rows ?? [:],
+                                 powerMinute: writePower ? minute : nil, power: writePower ? snapshot.power : nil, disk: disk)
         // 写盘放到后台，避免这一分钟落盘拖住下一轮采样。
         let prior = historyWrite
-        historyWrite = Task { [weak self] in
+        historyWrite = Task {
             await prior?.value
+            pendingHistory.append(batch)
+            await persistHistory()
+        }
+    }
+
+    private func persistHistory() async {
+        // 每次最多重试一次，后续随下一批或退出再试。连续失败六次的批次报告后淘汰。
+        for _ in 0..<2 where !pendingHistory.isEmpty {
+            let saved = pendingHistory.last { !$0.rows.isEmpty || !$0.disk.isEmpty }?.minute
             do {
-                if finished != nil || !disk.isEmpty {
-                    let saved = finished?.minute ?? minute - 1
-                    try await history.save(saved, finished?.rows ?? [:],
-                                           powerMinute: writePower ? minute : nil,
-                                           power: writePower ? power : nil, disk: disk)
-                    self?.historyClock.mark(saved)
-                } else if writePower {
-                    try await history.savePower(minute, power)
-                }
-            } catch { self?.onSaveFailure?(error) }
+                let result = try await history.save(pendingHistory)
+                pendingHistory = result.pending
+                if let saved { historyClock.mark(saved) }
+                if let error = result.error { onSaveFailure?(error) }
+            } catch { onSaveFailure?(error) }
+            for index in pendingHistory.indices { pendingHistory[index].failures += 1 }
+            pendingHistory.removeAll { $0.failures >= 6 }
+        }
+    }
+
+    private func restoreDisk(since day: Date, now: Date) async -> DiskBucket? {
+        // 先确定在途批次的提交结果，再用同一天未提交的增量补齐快照，包括本分钟。
+        await historyWrite?.value
+        do {
+            var result = try await history.disk(since: day, until: now + 60, step: HistoryRange.month.step).total
+            for batch in pendingHistory {
+                for bucket in batch.disk where bucket.date >= day && bucket.date <= now { result.add(bucket) }
+            }
+            if let bucket = disk.pending, bucket.date >= day && bucket.date <= now { result.add(bucket) }
+            return result
+        } catch {
+            if !Task.isCancelled { onSaveFailure?(error) }
+            return nil
         }
     }
 
@@ -467,16 +493,25 @@ final class Monitor: ObservableObject {
     func clearHistory() async {
         guard !clearingHistory else { return }
         clearingHistory = true
-        defer { clearingHistory = false }
         sampleGeneration &+= 1
-        previous = nil
-        disk = DiskActivity()
-        accumulator = MinuteAccumulator()
-        await historyWrite?.value
-        do {
-            try await history.clear()
-            historyClock.mark(0)
-        } catch { onSaveFailure?(error) }
+        let prior = historyWrite
+        let clear = Task {
+            await prior?.value
+            defer { clearingHistory = false }
+            do {
+                let vacuumError = try await history.clear()
+                previous = nil
+                disk = DiskActivity()
+                restoredDay = nil
+                accumulator = MinuteAccumulator()
+                powerMinute = 0
+                pendingHistory = []
+                historyClock.mark(0)
+                if let vacuumError { onSaveFailure?(vacuumError) }
+            } catch { onSaveFailure?(error) }
+        }
+        historyWrite = clear
+        await clear.value
     }
 
     func diskReport(since: Date, until: Date, step: Int) async -> DiskReport {

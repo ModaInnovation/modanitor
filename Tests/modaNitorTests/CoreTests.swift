@@ -856,9 +856,11 @@ final class CoreTests: XCTestCase {
         await flushTask?.value
         let saved = try await HistoryStore(url: historyURL).apps(since: now - 120)
         XCTAssertEqual(saved.map(\.id), ["/Applications/Demo.app"])
-        await AppController.waitForShutdown(Task {}, timeout: .milliseconds(200))
+        let quickFlush = await AppController.waitForShutdown(Task {}, timeout: .milliseconds(200))
+        XCTAssertTrue(quickFlush)
         let slow = Task<Void, Never> { try? await Task.sleep(for: .seconds(10)) }; let begin = ContinuousClock.now
-        await AppController.waitForShutdown(slow, timeout: .milliseconds(50))
+        let slowFlush = await AppController.waitForShutdown(slow, timeout: .milliseconds(50))
+        XCTAssertFalse(slowFlush)
         XCTAssertLessThan(ContinuousClock.now - begin, .milliseconds(500)); slow.cancel()
     }
 
