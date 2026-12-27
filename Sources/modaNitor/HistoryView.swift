@@ -6,24 +6,28 @@ import SwiftUI
 extension HistoryRange {
     var title: String {
         switch self {
+        case .live: tr("实时", "Live")
         case .hour: tr("1 小时", "1 hour")
         case .day: tr("24 小时", "24 hours")
         case .week: tr("7 天", "7 days")
+        case .month: tr("30 天", "30 days")
         }
     }
 
     func time(_ date: Date) -> String {
-        date.formatted(Date.FormatStyle(date: self == .week ? .abbreviated : .omitted, time: .shortened, locale: ModaLocale.shared.locale))
+        date.formatted(Date.FormatStyle(date: seconds > 86400 ? .abbreviated : .omitted,
+                                        time: self == .live ? .standard : .shortened, locale: ModaLocale.shared.locale))
     }
 
     fileprivate func axis(_ date: Date) -> String {
         let style = Date.FormatStyle(locale: ModaLocale.shared.locale)
-        return self == .week ? date.formatted(style.month(.defaultDigits).day()) : date.formatted(style.hour().minute())
+        if self == .live { return date.formatted(style.hour().minute().second()) }
+        return seconds > 86400 ? date.formatted(style.month(.defaultDigits).day()) : date.formatted(style.hour().minute())
     }
 
     /// 7 天聚合变化慢，不必每分钟全量重扫；已显示的结果继续留在屏幕上。
     func reloadToken(savedMinute: Int, extra: String = "") -> String {
-        let stamp = self == .week ? savedMinute / 10 : savedMinute
+        let stamp = seconds > 86400 ? savedMinute / 10 : savedMinute
         return extra.isEmpty ? "\(rawValue)-\(stamp)" : "\(rawValue)-\(extra)-\(stamp)"
     }
 }
@@ -87,7 +91,7 @@ struct HistoryPage: View {
 
     var body: some View {
         HStack {
-            ModaSegmentedPicker(tr("时间范围", "Range"), selection: $range, options: HistoryRange.allCases) { $0.title }
+            ModaSegmentedPicker(tr("时间范围", "Range"), selection: $range, options: HistoryRange.standard) { $0.title }
             SearchField(text: $controller.query)
             MetricPicker(byCPU: $byCPU)
         }
@@ -140,8 +144,17 @@ struct HistoryPage: View {
                     ShowAllButton(showAll: $showAll, limit: shortList, total: sorted.count)
                 }
             }
+        } else if apps != nil {
+            ModaSettingsCard {
+                ModaEmptyState(symbol: "chart.xyaxis.line", title: tr("还没有历史数据", "No history yet"),
+                               message: tr("modaNitor 运行一两分钟后，这里就会有数据。", "Data appears after modaNitor has been running for a minute or two."))
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        if apps != nil {
             HStack {
-                Text(tr("每分钟记录一次，保留 7 天，只存在这台 Mac 上。占用很小的不记录。", "Recorded every minute and kept for 7 days on this Mac only. Very small processes are skipped."))
+                Text(tr("占用和供电保留 7 天，磁盘活动保留 30 天。仅保存在本机。占用很小的不计入占用历史。",
+                        "Usage and power are kept locally for 7 days, disk activity for 30 days. Usage history skips small processes."))
                     .font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button(tr("清空历史", "Clear history")) { confirmClear = true }.buttonStyle(ActionStyle(destructive: true, size: .small))
@@ -156,13 +169,7 @@ struct HistoryPage: View {
                 }
                 Button(tr("取消"), role: .cancel) {}
             } message: {
-                Text(tr("应用占用和供电历史都会清空，无法恢复。", "This clears app usage and power history. It can’t be undone."))
-            }
-        } else if apps != nil {
-            ModaSettingsCard {
-                ModaEmptyState(symbol: "chart.xyaxis.line", title: tr("还没有历史数据", "No history yet"),
-                               message: tr("modaNitor 运行一两分钟后，这里就会有数据。", "Data appears after modaNitor has been running for a minute or two."))
-                    .frame(maxWidth: .infinity)
+                Text(tr("占用、磁盘活动和供电历史都会清空，无法恢复。", "This permanently clears usage, disk activity and power history."))
             }
         }
     }

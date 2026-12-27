@@ -120,11 +120,12 @@ struct HistorySort: Equatable {
 }
 
 enum HistoryRange: String, CaseIterable, Sendable {
-    case hour, day, week
+    case live, hour, day, week, month
 
-    var seconds: TimeInterval { [.hour: 3600, .day: 86400, .week: 7 * 86400][self]! }
-    /// 每个点合并多少分钟，让三种范围都在 60 到 340 个点之间。
-    var step: Int { [.hour: 1, .day: 5, .week: 30][self]! }
+    static let standard: [Self] = [.hour, .day, .week]
+    var seconds: TimeInterval { [.live: 180, .hour: 3600, .day: 86400, .week: 7 * 86400, .month: 30 * 86400][self]! }
+    /// 每个历史点合并的分钟数。实时曲线直接显示每次采样。
+    var step: Int { [.live: 1, .hour: 1, .day: 5, .week: 30, .month: 120][self]! }
 }
 
 /// 把几秒一次的读数合并成每分钟一条。
@@ -175,7 +176,16 @@ struct MinuteAccumulator: Sendable {
     }
 }
 
-/// 历史数据只存在本机，保留 7 天。写入走独立连接，查询走只读连接，避免 7 天聚合堵住每分钟落盘。
+struct HistoryBatch: Sendable {
+    let minute: Int
+    var rows: [SeriesKey: MinuteUsage] = [:]
+    var powerMinute: Int?
+    var power: PowerState?
+    var disk: [DiskBucket] = []
+    var failures = 0
+}
+
+/// 占用和供电保留 7 天，磁盘活动保留 30 天。聚合走只读连接，避免堵住每分钟落盘。
 actor HistoryStore {
     struct Failure: Error, CustomStringConvertible {
         let code: Int32
@@ -206,17 +216,40 @@ actor HistoryStore {
         try save(minute, rows, powerMinute: nil, power: nil)
     }
 
-    /// 把这一分钟的占用和供电写进同一个事务，减少两次 autocommit。
-    func save(_ minute: Int, _ rows: [SeriesKey: MinuteUsage], powerMinute: Int?, power: PowerState?) throws {
+    func save(_ minute: Int, _ rows: [SeriesKey: MinuteUsage], powerMinute: Int?, power: PowerState?,
+              disk: [DiskBucket] = []) throws {
+        let batch = HistoryBatch(minute: minute, rows: rows, powerMinute: powerMinute, power: power, disk: disk)
+        if let error = try save([batch]).error { throw error }
+    }
+
+    /// 全部回滚时抛错。提交后只返回未写入的磁盘增量，避免重放已提交的读写量。
+    func save(_ batches: [HistoryBatch]) throws -> (pending: [HistoryBatch], error: Error?) {
         try open()
         try writer.exec("BEGIN IMMEDIATE")
+        var pending: [HistoryBatch] = []
+        var diskError: Error?
         do {
-            try write(rows, minute: minute)
-            if let powerMinute, let power { try writePower(powerMinute, power) }
-            try pruneIfNeeded(minute)
+            for batch in batches {
+                try write(batch.rows, minute: batch.minute)
+                if let minute = batch.powerMinute, let power = batch.power { try writePower(minute, power) }
+                if !batch.disk.isEmpty {
+                    try writer.exec("SAVEPOINT disk")
+                    do {
+                        for bucket in batch.disk { try writeDisk(bucket) }
+                    } catch {
+                        try writer.exec("ROLLBACK TO disk")
+                        pending.append(HistoryBatch(minute: batch.minute, disk: batch.disk, failures: batch.failures))
+                        diskError = error
+                    }
+                    try writer.exec("RELEASE disk")
+                }
+                try pruneIfNeeded(batch.minute)
+            }
             try writer.exec("COMMIT")
+            return (pending, diskError)
         } catch {
             ids = [:]
+            lastPrune = 0
             try? writer.exec("ROLLBACK")
             throw error
         }
@@ -228,14 +261,28 @@ actor HistoryStore {
         try writePower(minute, power)
     }
 
-    func clear() async throws {
+    /// 删除事务失败才抛错。提交后的空间回收失败单独报告，调用方仍须丢弃旧缓存。
+    @discardableResult
+    func clear() async throws -> Error? {
         try open()
         await reader.close()
         ids = [:]
-        try writer.run("DELETE FROM sample")
-        try writer.run("DELETE FROM series")
-        try writer.run("DELETE FROM power")
-        try writer.run("VACUUM")
+        try writer.exec("BEGIN IMMEDIATE")
+        do {
+            try writer.exec("""
+                DELETE FROM sample;
+                DELETE FROM series;
+                DELETE FROM power;
+                DELETE FROM disk_sample;
+                DELETE FROM disk_source;
+                DELETE FROM disk_time;
+                COMMIT;
+                """)
+        } catch {
+            try? writer.exec("ROLLBACK")
+            throw error
+        }
+        do { try writer.run("VACUUM"); return nil } catch { return error }
     }
 
     // MARK: 查询（只读连接，不占用写入 actor）
@@ -258,6 +305,11 @@ actor HistoryStore {
     nonisolated func power(since: Date, step: Int) async throws -> [PowerPoint] {
         try await prepareForReading()
         return try await reader.power(since: since, step: step)
+    }
+
+    nonisolated func disk(since: Date, until: Date, step: Int) async throws -> DiskReport {
+        try await prepareForReading()
+        return try await reader.disk(since: since, until: until, step: step)
     }
 
     static func segmented<Point: TimelinePoint>(_ points: [Point], step: Int) -> [Point] {
@@ -290,11 +342,36 @@ actor HistoryStore {
                         HistorySQL.milliwatts(power.inputWatts), HistorySQL.milliwatts(power.loadWatts)])
     }
 
+    private func writeDisk(_ bucket: DiskBucket) throws {
+        let stamp = HistorySQL.minute(bucket.date)
+        let minute = HistorySQL.Value.int(stamp)
+        // 正常退出后可能在同一分钟重新打开。每次只提交已从累加器移走的增量。
+        try writer.run("""
+            INSERT INTO disk_time VALUES (?,?) ON CONFLICT(minute) DO UPDATE SET millis = millis + excluded.millis
+            """, [minute, .int(Int64((bucket.seconds * 1000).rounded()))])
+        for (key, bytes) in bucket.bytes where bytes != DiskBytes() {
+            // 清理每小时一次，存小时即可，避免每分钟改写进程名所在的数据页。
+            let id = try writer.query("""
+                INSERT INTO disk_source (app, process, pid, started, last_hour) VALUES (?,?,?,?,?)
+                ON CONFLICT(pid, started, app, process) DO UPDATE SET last_hour = max(last_hour, excluded.last_hour) RETURNING id
+                """, [.text(key.app), .text(key.name), .int(Int64(key.identity.pid)),
+                      .int(Int64(bitPattern: key.identity.started)), .int(stamp / 60)]) { sqlite3_column_int64($0, 0) }[0]
+            try writer.run("""
+                INSERT INTO disk_sample VALUES (?,?,?,?) ON CONFLICT(minute, source) DO UPDATE SET
+                reads = reads + excluded.reads, writes = writes + excluded.writes
+                """, [minute, .int(id), .real(bytes.read), .real(bytes.written)])
+        }
+    }
+
     private func pruneIfNeeded(_ minute: Int) throws {
         guard minute - lastPrune >= 60 else { return }
         try writer.run("DELETE FROM sample WHERE series IN (SELECT id FROM series) AND minute < ?", [.int(Int64(minute - Self.keepMinutes))])
         try writer.run("DELETE FROM series WHERE id NOT IN (SELECT DISTINCT series FROM sample)")
         try writer.run("DELETE FROM power WHERE minute < ?", [.int(Int64(minute - Self.keepMinutes))])
+        let cutoff = Int64(minute - 30 * 1440)
+        try writer.run("DELETE FROM disk_sample WHERE minute < ?", [.int(cutoff)])
+        try writer.run("DELETE FROM disk_time WHERE minute < ?", [.int(cutoff)])
+        try writer.run("DELETE FROM disk_source WHERE last_hour < ?", [.int(cutoff / 60)])
         ids = [:]
         lastPrune = minute
     }
@@ -329,7 +406,8 @@ actor HistoryStore {
             // 每分钟只写一次，用 WAL 减少写盘。
             try writer.exec("PRAGMA journal_mode = WAL")
             try writer.exec("PRAGMA synchronous = NORMAL")
-            try writer.exec("PRAGMA busy_timeout = 3000")
+            // 退出最多等两秒，给在途事务和最后刷盘各留两次尝试的时间。
+            try writer.exec("PRAGMA busy_timeout = 350")
             try writer.exec("CREATE TABLE IF NOT EXISTS series (id INTEGER PRIMARY KEY, app TEXT NOT NULL, process TEXT NOT NULL, name TEXT NOT NULL, UNIQUE (app, process))")
             try writer.exec("""
                 CREATE TABLE IF NOT EXISTS sample (series INTEGER NOT NULL, minute INTEGER NOT NULL, memory INTEGER NOT NULL, peak_memory INTEGER NOT NULL,
@@ -337,6 +415,14 @@ actor HistoryStore {
                 """)
             // 功率存毫瓦，读不到时留空。
             try writer.exec("CREATE TABLE IF NOT EXISTS power (minute INTEGER PRIMARY KEY, percent INTEGER NOT NULL, plugged INTEGER NOT NULL, input INTEGER, load INTEGER)")
+            // 仅记录有活动的进程。独立保存观测时间，区分空闲与未采样。
+            try writer.exec("""
+                CREATE TABLE IF NOT EXISTS disk_time (minute INTEGER PRIMARY KEY, millis INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS disk_source (id INTEGER PRIMARY KEY, app TEXT NOT NULL, process TEXT NOT NULL,
+                    pid INTEGER NOT NULL, started INTEGER NOT NULL, last_hour INTEGER NOT NULL, UNIQUE(pid, started, app, process));
+                CREATE TABLE IF NOT EXISTS disk_sample (minute INTEGER NOT NULL, source INTEGER NOT NULL,
+                    reads INTEGER NOT NULL, writes INTEGER NOT NULL, PRIMARY KEY(minute, source)) WITHOUT ROWID;
+                """)
         } catch {
             writer.close()
             throw error
@@ -409,6 +495,39 @@ private actor HistoryReader {
                          peakMemory: HistorySQL.bytes($0, 2), cores: HistorySQL.cores($0, 3), peakCores: HistorySQL.cores($0, 4))
         }
         return HistoryStore.segmented(points, step: step)
+    }
+
+    func disk(since: Date, until: Date, step: Int) throws -> DiskReport {
+        try open()
+        let start = HistorySQL.minute(since), end = HistorySQL.minute(until)
+        // 聚合共用一次 WAL 快照，防止中途写入或清空导致分母与分子错位。
+        try handle.exec("BEGIN")
+        defer { try? handle.exec("ROLLBACK") }
+        let times = try handle.query("""
+            SELECT (minute - ?1) / ?3 AS bucket, SUM(millis) FROM disk_time
+            WHERE minute >= ?1 AND minute < ?2 GROUP BY bucket ORDER BY bucket
+            """, [.int(start), .int(end), .int(Int64(step))]) { (sqlite3_column_int64($0, 0), sqlite3_column_double($0, 1) / 1000) }
+        var report = DiskReport(total: DiskBucket(date: since), end: until)
+        // 按时间段走主键，避免 30 天的 GROUP BY 排序溢出到磁盘。
+        for (index, seconds) in times where seconds > 0 {
+            try Task.checkCancellation()
+            let minute = start + index * Int64(step)
+            let rows = try handle.query("""
+                SELECT app, process, pid, started, r, w FROM (
+                    SELECT source, TOTAL(reads) AS r, TOTAL(writes) AS w
+                    FROM disk_sample WHERE minute >= ? AND minute < ? GROUP BY source
+                ) JOIN disk_source ON disk_source.id = source
+                """, [.int(minute), .int(min(end, minute + Int64(step)))]) {
+                let identity = ProcessIdentity(pid: sqlite3_column_int($0, 2), started: UInt64(bitPattern: sqlite3_column_int64($0, 3)))
+                let key = DiskProcess(app: HistorySQL.text($0, 0), name: HistorySQL.text($0, 1), identity: identity)
+                return (key, DiskBytes(read: sqlite3_column_double($0, 4), written: sqlite3_column_double($0, 5)))
+            }
+            let bucket = DiskBucket(date: Date(timeIntervalSince1970: Double(minute * 60)),
+                                    seconds: seconds, bytes: Dictionary(rows, uniquingKeysWith: +))
+            report.buckets.append(bucket)
+            report.total.add(bucket)
+        }
+        return report
     }
 
     func power(since: Date, step: Int) throws -> [PowerPoint] {
@@ -485,6 +604,7 @@ private final class SQLiteHandle {
             let position = Int32(index + 1)
             switch value {
             case .int(let number): sqlite3_bind_int64(statement, position, number)
+            case .real(let number): sqlite3_bind_double(statement, position, number)
             case .text(let text): sqlite3_bind_text(statement, position, text, -1, transient)
             case .null: sqlite3_bind_null(statement, position)
             }
@@ -525,7 +645,7 @@ private final class SQLiteHandle {
 
 /// 内存存 KB，处理器存千分之一核。整数比小数省一半以上空间，满 7 天约 40 MB。
 private enum HistorySQL {
-    enum Value { case int(Int64), text(String), null }
+    enum Value { case int(Int64), real(Double), text(String), null }
 
     static func kilobytes(_ bytes: Double) -> Value { .int(Int64((bytes / 1024).rounded())) }
     static func millicores(_ cores: Double) -> Value { .int(Int64((cores * 1000).rounded())) }

@@ -71,7 +71,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
             refresh()
         }
     }
-    /// 占用和历史共用的搜索词，切换页面后接着用。
+    /// 占用、历史和磁盘活动共用搜索词，切换页面后接着用。
     @Published var query = ""
     private let defaults: UserDefaults
     private var status: NSStatusItem?
@@ -119,21 +119,25 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         guard !terminating else { return .terminateLater }
         guard let flushTask = monitor.stop() else { return .terminateNow }
         terminating = true
-        Task { @MainActor in await Self.waitForShutdown(flushTask); sender.reply(toApplicationShouldTerminate: true) }
+        Task { @MainActor in
+            let flushed = await Self.waitForShutdown(flushTask)
+            if !flushed { DiagnosticCenter.shared.record(level: .error, category: "log", event: "shutdown_flush_timeout") }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
         return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) { terminating = true; _ = monitor.stop() }
 
-    static func waitForShutdown(_ task: Task<Void, Never>, timeout: Duration = .seconds(2)) async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+    static func waitForShutdown(_ task: Task<Void, Never>, timeout: Duration = .seconds(2)) async -> Bool {
+        await withCheckedContinuation { continuation in
             var resumed = false, waiter: Task<Void, Never>?, timer: Task<Void, Never>?
-            let finish: @MainActor () -> Void = {
+            let finish: @MainActor (Bool) -> Void = { completed in
                 guard !resumed else { return }
-                resumed = true; waiter?.cancel(); timer?.cancel(); continuation.resume()
+                resumed = true; waiter?.cancel(); timer?.cancel(); continuation.resume(returning: completed)
             }
-            waiter = Task { @MainActor in await task.value; finish() }
-            timer = Task { @MainActor in try? await Task.sleep(for: timeout); finish() }
+            waiter = Task { @MainActor in await task.value; finish(true) }
+            timer = Task { @MainActor in try? await Task.sleep(for: timeout); finish(false) }
         }
     }
 

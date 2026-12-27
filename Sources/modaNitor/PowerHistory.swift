@@ -17,7 +17,7 @@ struct PowerHistory: View {
     }
 
     var body: some View {
-        ModaSegmentedPicker(tr("时间范围", "Range"), selection: $range, options: HistoryRange.allCases) { $0.title }
+        ModaSegmentedPicker(tr("时间范围", "Range"), selection: $range, options: HistoryRange.standard) { $0.title }
             .task(id: range.reloadToken(savedMinute: historyClock.savedMinute)) { points = await monitor.powerPoints(range) }
         ModaSettingsCard {
             if let points, !points.isEmpty {

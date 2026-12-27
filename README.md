@@ -58,6 +58,7 @@ Traditional Mac system monitors show CPU, memory, and battery charts well, but l
 
 ### App-Grouped Usage & Lazy Dev/AI Attribution
 
+- **Disk activity** tracks process disk reads and logical writes, including repeated overwrites. Sort by live rates or today's totals. Expand an app and select a PID to see its trend, or review totals and average rates over 1 hour, 24 hours, 7 days or 30 days.
 - **Responsible-app grouping**: Rolls scattered helper processes, background services, and Apple Virtualization VMs (`com.apple.Virtualization.VirtualMachine`) up under the outermost `.app` that opened them, showing combined memory, CPU cores, process count, and **Started by** parent chains.
 - **VM memory awareness**: Highlights virtual machines holding 4 GB or more of memory, noting that allocated VM memory is not returned immediately when idle.
 - **On-demand Dev & AI process inspection**: Expanding an app row in **Usage** inspects its same-user child processes directly via `libproc` (with zero spawned subprocesses) to identify **Claude**, **Codex**, **OpenCode**, **Next.js**, **Vite**, **uv**, **Python**, **Node.js**, **QEMU**, **Tart**, **Swift**, **Cargo**, and **Go**—displaying each child's **PID**, **listening TCP ports** (IPv4/IPv6), **working directory**, and memory, with a safe **Stop** action (`SIGTERM` after verifying PID + start time).
@@ -91,7 +92,7 @@ Traditional Mac system monitors show CPU, memory, and battery charts well, but l
 | **Sleep blocker diagnostics** | Built-in (with `coreaudiod` owner attribution & 1 h alerts) | Not a dedicated sleep-assertion view | Not a dedicated sleep-assertion view |
 | **Charger shortfall & power history** | Live drain warning + aligned 7-day battery & wattage charts | Battery, power, adapter wattage & historical graphs | Battery & wattage telemetry |
 | **App-grouped usage & Dev/AI attribution** | Groups child processes by launching app; lazy Dev/AI child inspection (ports, CWD, safe Stop) | Per-process CPU/memory top lists | Per-process CPU/memory top lists |
-| **Network, Disk I/O, fan & per-sensor temps** | Not included (focuses on CPU, memory, thermal state, sleep & power) | Full suite (network, disk, GPU, fans, temperatures, weather, clocks) | Broad modules (CPU, GPU, RAM, disk, network, sensors, Bluetooth) |
+| **Network, Disk I/O, fan & per-sensor temps** | Disk activity by app and PID | Full suite (network, disk, GPU, fans, temperatures, weather, clocks) | Broad modules (CPU, GPU, RAM, disk, network, sensors, Bluetooth) |
 | **Permissions & privacy** | Zero permissions required; 100% local, no telemetry | Optional helper for fan control & elevated metrics | Runs locally; optional helper/permissions vary by module |
 | **Platform** | macOS 15+ (Apple Silicon), native Swift/SwiftUI | macOS (Apple Silicon & Intel) | macOS (Apple Silicon & Intel) |
 
@@ -115,10 +116,11 @@ Prefer one place to install and update all Moda utilities? Download [Moda Hub](h
 - **System & other-user processes**: macOS does not allow unprivileged apps to read exact physical memory footprints for system or other-user processes; `modaNitor` shows those as estimates.
 - **Process grouping**: Grouping child processes under their launching app relies on an undocumented Apple interface (`responsibility_get_pid_responsible_for_pid`). If macOS removes it, processes fall back to individual accounting.
 - **Safe termination**: **Quit** and **Stop** always send normal termination requests (`terminate()` / `SIGTERM`) and never force-quit.
-- **Scope**: `modaNitor` intentionally omits network throughput, disk I/O throughput, fan RPM, and per-sensor temperature gauges in favor of actionable slowdown, sleep, and power diagnostics.
+- Disk activity requires two consecutive readings. Cached reads and short-lived processes can be missed. Logical writes can differ from physical SSD writes. Historical rates use the total observed time in the selected range.
 
 ## Privacy & Permissions
 
+- Disk activity is aggregated by minute and kept on this Mac for 30 days. **Clear history** in **History** clears disk activity along with usage and power history.
 - **Zero required permissions**: No administrator password, Accessibility, Screen Recording, or Full Disk Access is needed.
 - **100% local storage**: Usage history (`history.sqlite`, 7-day rolling retention, skipping tiny processes below 50 MB / 0.02 cores) and slowdown logs (`slowdowns.json`, 30-day retention) are stored only under `~/Library/Application Support/modaNitor/` on your Mac and can be cleared anytime from the app.
 - **No accounts, no telemetry**: `modaNitor` collects no analytics and disables Sparkle system profiling (`SUEnableSystemProfiling = false`).

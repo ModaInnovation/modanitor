@@ -51,6 +51,7 @@ struct ProcessReading: Equatable, Sendable {
     let memory: UInt64
     let source: ReadingSource
     let cachedCores: Double?
+    let disk: DiskCounters?
     /// 其他用户的进程读不到精确占用，用系统回退或 ps 的常驻内存估计。
     var estimated: Bool { source != .exact }
 
@@ -65,7 +66,8 @@ struct ProcessReading: Equatable, Sendable {
         memory: UInt64,
         estimated: Bool = false,
         source: ReadingSource? = nil,
-        cachedCores: Double? = nil
+        cachedCores: Double? = nil,
+        disk: DiskCounters? = nil
     ) {
         self.pid = pid
         self.ppid = ppid
@@ -77,6 +79,7 @@ struct ProcessReading: Equatable, Sendable {
         self.memory = memory
         self.source = source ?? (estimated ? .ps : .exact)
         self.cachedCores = cachedCores
+        self.disk = disk
     }
 }
 
@@ -114,6 +117,8 @@ enum MemoryPressure: Int32, Sendable {
 }
 
 enum Sampler {
+    typealias ExactUsage = (cpu: UInt64, memory: UInt64, disk: DiskCounters)
+
     final class PathCache: @unchecked Sendable {
         private let storage = OSAllocatedUnfairLock<[PathCacheKey: String?]>(initialState: [:])
 
@@ -188,7 +193,7 @@ enum Sampler {
         psCache: PSCache? = nil,
         myUID: uid_t,
         table: [ProcessTableEntry],
-        exactUsage: (pid_t) -> (cpu: UInt64, memory: UInt64)?,
+        exactUsage: (pid_t) -> ExactUsage?,
         taskInfoUsage: (pid_t) -> (cpu: UInt64, memory: UInt64)?,
         estimatedUsage: () -> [pid_t: (cpu: UInt64, memory: UInt64)],
         executablePath: (pid_t, UInt64, String) -> String?,
@@ -199,7 +204,7 @@ enum Sampler {
         swapUsed: UInt64,
         memoryUsed: UInt64 = 0
     ) -> RawSample {
-        var exact: [pid_t: (cpu: UInt64, memory: UInt64)] = [:]
+        var exact: [pid_t: ExactUsage] = [:]
         var taskFallback: [pid_t: (cpu: UInt64, memory: UInt64)] = [:]
         var needsEstimate = false
         for entry in table {
@@ -226,7 +231,7 @@ enum Sampler {
             let source: ReadingSource
             let cachedCores: Double?
             if let value = exact[entry.pid] {
-                reading = value
+                reading = (value.cpu, value.memory)
                 source = .exact
                 cachedCores = nil
             } else if let value = taskFallback[entry.pid] {
@@ -258,7 +263,7 @@ enum Sampler {
                 path: executablePath(entry.pid, entry.started, entry.name) ?? entry.name,
                 responsible: owner > 0 ? owner : entry.pid,
                 cpuNanos: reading.cpu, memory: reading.memory,
-                source: source, cachedCores: cachedCores
+                source: source, cachedCores: cachedCores, disk: exact[entry.pid]?.disk
             )
         }
         let sampleEstimatedUptime = ranPS ? sampledUptime : psCache?.uptimeNanos
@@ -312,13 +317,15 @@ enum Sampler {
         }
     }
 
-    private static func exactUsage(_ pid: pid_t) -> (cpu: UInt64, memory: UInt64)? {
+    private static func exactUsage(_ pid: pid_t) -> ExactUsage? {
         var info = rusage_info_v4()
         let status = withUnsafeMutablePointer(to: &info) { pointer in
             pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
         }
         guard status == 0 else { return nil }
-        return (UInt64(Double(info.ri_user_time + info.ri_system_time) * timebase), info.ri_phys_footprint)
+        // 逻辑写入包含被缓存合并的重复覆盖。磁盘读取不含直接命中缓存的数据。
+        let disk = DiskCounters(read: info.ri_diskio_bytesread, written: info.ri_logical_writes)
+        return (UInt64(Double(info.ri_user_time + info.ri_system_time) * timebase), info.ri_phys_footprint, disk)
     }
 
     private static func taskInfoUsage(_ pid: pid_t) -> (cpu: UInt64, memory: UInt64)? {

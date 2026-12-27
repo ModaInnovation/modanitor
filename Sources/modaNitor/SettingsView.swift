@@ -5,12 +5,13 @@ import ModaUpdate
 import SwiftUI
 
 enum Page: String, CaseIterable, Hashable {
-    case usage, history, sleep, power, slowdowns, general, updates
+    case usage, history, disk, sleep, power, slowdowns, general, updates
 
     var title: String {
         switch self {
         case .usage: tr("占用", "Usage")
         case .history: tr("历史", "History")
+        case .disk: tr("磁盘活动", "Disk activity")
         case .sleep: tr("休眠", "Sleep")
         case .power: tr("供电", "Power")
         case .slowdowns: tr("卡顿记录", "Slowdowns")
@@ -23,6 +24,8 @@ enum Page: String, CaseIterable, Hashable {
         switch self {
         case .usage: tr("零散的进程归到真正打开它的应用。点名称查看说明。", "Processes are grouped under the app that opened them. Click a name for details.")
         case .history: tr("查看每个应用和进程过去的占用，已经退出的也在。", "See past usage for every app and process, including ones that have quit.")
+        case .disk: tr("按进程统计磁盘读取和逻辑写入。重复覆盖也会累计，与硬盘实际写入量有别。",
+                       "Process disk reads and logical writes. Overwrites count even when the drive writes less.")
         case .sleep: tr("查看是谁不让 Mac 自动休眠。", "See what is stopping your Mac from sleeping on its own.")
         case .power: tr("查看充电器和电池现在和过去的情况。", "Check the charger and battery, now and over time.")
         case .slowdowns: tr("卡完再打开，也能查到当时谁占得最多。只存在这台 Mac 上。", "See what was using the most during a slowdown, even after it’s over. Stored on this Mac only.")
@@ -34,6 +37,7 @@ enum Page: String, CaseIterable, Hashable {
         switch self {
         case .usage: "chart.bar"
         case .history: "chart.xyaxis.line"
+        case .disk: "internaldrive"
         case .sleep: "moon"
         case .power: "bolt"
         case .slowdowns: "clock.arrow.circlepath"
@@ -65,6 +69,7 @@ struct SettingsView: View {
             switch controller.page {
             case .usage: UsagePage(controller: controller, monitor: monitor)
             case .history: HistoryPage(controller: controller, monitor: monitor, historyClock: monitor.historyClock)
+            case .disk: DiskPage(monitor: monitor, clock: monitor.historyClock, query: $controller.query)
             case .sleep: SleepPage(controller: controller, monitor: monitor)
             case .power: PowerPage(monitor: monitor)
             case .slowdowns: SlowdownPage(monitor: monitor)
