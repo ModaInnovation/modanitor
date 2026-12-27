@@ -1,13 +1,13 @@
 {
-  "originHash" : "279ccc8e2d73630253714f52ce322a5861e1b26632c425f42205e6c3cf9b20eb",
+  "originHash" : "024c82440ca6d00cfe31a65b4ea964d80f42cc8ec85c1343968490eceb3e7214",
   "pins" : [
     {
       "identity" : "modakit",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/ModaInnovation/ModaKit.git",
       "state" : {
-        "revision" : "a904b87116a132ab79cff90c578fd2063e93955d",
-        "version" : "0.5.5"
+        "revision" : "8823b77415582a788495601eb1782d6392b28e83",
+        "version" : "0.6.2"
       }
     }
   ],

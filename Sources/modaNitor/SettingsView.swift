@@ -125,7 +125,7 @@ struct GeneralPage: View {
             }
         }
         NotificationHint(notifications: controller.notifications)
-        ModaDiagnosticsSection(config: AppController.feedback, center: .shared, extraSectionsProvider: { [] })
+        ModaDiagnosticsSection(config: AppController.feedback, center: .shared)
             .onAppear {
                 loginItem.refresh()
                 Task { await controller.notifications.refreshAuthorizationStatus() }
