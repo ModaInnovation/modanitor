@@ -107,8 +107,12 @@ final class Monitor: ObservableObject {
     /// 含进行中卡顿的实时记录；`log` 只同步界面需要看到的变化。
     private var logStorage: SlowdownLog
     private var accumulator = MinuteAccumulator()
+    private(set) var disk = DiskActivity()
+    private var historyWrite: Task<Void, Never>?
+    private var clearingHistory = false
     private var powerMinute = 0
     private var previous: RawSample?
+    private var previousDate: Date?
     private var psCache: PSCache?
     private var loop: Task<Void, Never>?
     private var sleeper: Task<Void, Error>?
@@ -191,6 +195,7 @@ final class Monitor: ObservableObject {
 
     private func resetOnPowerTransition(finishLog: Bool, restartLoop: Bool) {
         sampleGeneration &+= 1; previous = nil; psCache = nil
+        disk.pause()
         if finishLog, finishLogStorage() { saveLog() }
         if restartLoop, !stopped, loop != nil { start() }
     }
@@ -242,35 +247,43 @@ final class Monitor: ObservableObject {
         loop = nil
         if finishLogStorage() { saveLog() }
         // 不阻塞主线程，把尚未满一分钟的数据和卡顿记录交给后台刷盘并由调用方按需等待。
-        let pending = accumulator.flush()
         guard firstStop else { return nil }
+        let pending = accumulator.flush()
+        let pendingDisk = disk.flush()
         let history = self.history
         let logWrite = self.logWrite
-        guard pending != nil || logWrite != nil else { return nil }
+        let historyWrite = self.historyWrite
+        guard pending != nil || pendingDisk != nil || logWrite != nil || historyWrite != nil else { return nil }
         return Task.detached(priority: .utility) {
             await logWrite?.value
-            if let pending {
-                try? await history.save(pending.minute, pending.rows)
+            await historyWrite?.value
+            if let minute = pending?.minute ?? pendingDisk.map({ Int($0.date.timeIntervalSince1970 / 60) }) {
+                try? await history.save(minute, pending?.rows ?? [:], powerMinute: nil, power: nil,
+                                        disk: pendingDisk.map { [$0] } ?? [])
             }
         }
     }
 
     @discardableResult
     func tick(now: Date = Date()) async -> Bool {
-        guard !sampling, !stopped, !Task.isCancelled else { return false }
+        guard !sampling, !stopped, !clearingHistory, !Task.isCancelled else { return false }
         sampling = true
         defer { sampling = false }
         let generation = sampleGeneration
         let before = previous
+        let beforeDate = previousDate
         let watched = isWatched
         let slowActive = isSlowdownActive
         let currentCache = psCache
         let provider = sampleProvider
-        let (raw, next, refreshedPS) = await Task.detached(priority: .utility) {
-            provider(before, watched, slowActive, currentCache, now)
+        let (raw, next, refreshedPS, interval) = await Task.detached(priority: .utility) {
+            let (raw, next, refreshed) = provider(before, watched, slowActive, currentCache, now)
+            let interval = DiskInterval(raw, since: before, owners: next.ownerByPID, at: now, previousDate: beforeDate)
+            return (raw, next, refreshed, interval)
         }.value
         guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
         previous = raw
+        previousDate = now
         let keepCache = isWatched || logStorage.current != nil || Diagnosis.slowKind(next) != nil
         if keepCache {
             if refreshedPS { psCache = Self.makePSCache(from: raw, at: now) }
@@ -283,9 +296,17 @@ final class Monitor: ObservableObject {
         await Task.detached(priority: .utility) {
             AppIconCache.shared.prewarm(iconPaths)
         }.value
+        let day = Calendar.current.startOfDay(for: now)
+        var restored: DiskBucket?
+        if disk.today.date != day {
+            // 同一分钟重启时也要纳入前一次退出已刷盘的部分，只在本地日期变化时读一次。
+            restored = await diskReport(since: day, until: now + 60, step: HistoryRange.month.step).total
+        }
+        guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
+        let finishedDisk = disk.record(interval, restored: restored)
         snapshot = next
         feedLog(next, at: now)
-        await record(next)
+        record(next, at: now, disk: finishedDisk)
         guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
         onUpdate?()
         return true
@@ -394,23 +415,26 @@ final class Monitor: ObservableObject {
 
     var slowdowns: [Slowdown] { (logStorage.current.map { [$0] } ?? []) + logStorage.events }
 
-    private func record(_ snapshot: Snapshot) async {
-        let now = Date(), minute = Int(now.timeIntervalSince1970 / 60)
+    private func record(_ snapshot: Snapshot, at now: Date, disk: [DiskBucket]) {
+        let minute = Int(now.timeIntervalSince1970 / 60)
         let finished = accumulator.add(snapshot.apps, at: now)
         // 系统的功耗读数本身就更新得慢，每分钟记一次就够。
         let writePower = minute != powerMinute
         if writePower { powerMinute = minute }
-        guard finished != nil || writePower else { return }
+        guard finished != nil || writePower || !disk.isEmpty else { return }
         let history = self.history
         let power = snapshot.power
         // 写盘放到后台，避免这一分钟落盘拖住下一轮采样。
-        Task { [weak self] in
+        let prior = historyWrite
+        historyWrite = Task { [weak self] in
+            await prior?.value
             do {
-                if let finished {
-                    try await history.save(finished.minute, finished.rows,
+                if finished != nil || !disk.isEmpty {
+                    let saved = finished?.minute ?? minute - 1
+                    try await history.save(saved, finished?.rows ?? [:],
                                            powerMinute: writePower ? minute : nil,
-                                           power: writePower ? power : nil)
-                    self?.historyClock.mark(finished.minute)
+                                           power: writePower ? power : nil, disk: disk)
+                    self?.historyClock.mark(saved)
                 } else if writePower {
                     try await history.savePower(minute, power)
                 }
@@ -441,7 +465,25 @@ final class Monitor: ObservableObject {
     }
 
     func clearHistory() async {
-        do { try await history.clear() } catch { onSaveFailure?(error) }
+        guard !clearingHistory else { return }
+        clearingHistory = true
+        defer { clearingHistory = false }
+        sampleGeneration &+= 1
+        previous = nil
+        disk = DiskActivity()
+        accumulator = MinuteAccumulator()
+        await historyWrite?.value
+        do {
+            try await history.clear()
+            historyClock.mark(0)
+        } catch { onSaveFailure?(error) }
+    }
+
+    func diskReport(since: Date, until: Date, step: Int) async -> DiskReport {
+        do { return try await history.disk(since: since, until: until, step: step) } catch {
+            if !Task.isCancelled { onSaveFailure?(error) }
+            return DiskReport(total: DiskBucket(date: since), end: until)
+        }
     }
 
     private func read<T>(_ query: (HistoryStore) async throws -> [T]) async -> [T] {

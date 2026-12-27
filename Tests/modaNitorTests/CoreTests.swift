@@ -411,7 +411,7 @@ final class CoreTests: XCTestCase {
             includeEstimated: false,
             myUID: 501,
             table: table,
-            exactUsage: { pid in exactCalls.append(pid); order.append("exact"); return (100, 200) },
+            exactUsage: { pid in exactCalls.append(pid); order.append("exact"); return (100, 200, DiskCounters(read: 30, written: 40)) },
             taskInfoUsage: { _ in nil },
             estimatedUsage: { psCalls += 1; order.append("ps"); return [1: (10, 50)] },
             executablePath: { pid, _, _ in "/bin/\(pid)" },
@@ -426,6 +426,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(order, ["exact", "uptime", "hostTicks"])
         XCTAssertEqual(idle.processes[10]?.estimated, false)
         XCTAssertEqual(idle.processes[10]?.source, .exact)
+        XCTAssertEqual(idle.processes[10]?.disk, DiskCounters(read: 30, written: 40))
         XCTAssertNil(idle.processes[1])
 
         exactCalls = []
@@ -434,7 +435,7 @@ final class CoreTests: XCTestCase {
             includeEstimated: true,
             myUID: 501,
             table: table,
-            exactUsage: { pid in exactCalls.append(pid); order.append("exact"); return (100, 200) },
+            exactUsage: { pid in exactCalls.append(pid); order.append("exact"); return (100, 200, DiskCounters(read: 30, written: 40)) },
             taskInfoUsage: { _ in nil },
             estimatedUsage: { psCalls += 1; order.append("ps"); return [1: (10, 50)] },
             executablePath: { pid, _, _ in "/bin/\(pid)" },
@@ -449,6 +450,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(order, ["exact", "ps", "uptime", "hostTicks"])
         XCTAssertEqual(active.processes[1]?.estimated, true)
         XCTAssertEqual(active.processes[1]?.source, .ps)
+        XCTAssertNil(active.processes[1]?.disk)
         XCTAssertEqual(active.estimatedUptimeNanos, 200)
     }
 
@@ -472,6 +474,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(psCalls, 0)
         XCTAssertEqual(sample.processes[20]?.estimated, true)
         XCTAssertEqual(sample.processes[20]?.source, .taskInfo)
+        XCTAssertNil(sample.processes[20]?.disk)
         XCTAssertEqual(sample.processes[20]?.cpuNanos, 123)
         XCTAssertEqual(sample.processes[20]?.memory, 456)
     }

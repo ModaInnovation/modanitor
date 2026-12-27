@@ -71,7 +71,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
             refresh()
         }
     }
-    /// 占用和历史共用的搜索词，切换页面后接着用。
+    /// 占用、历史和磁盘活动共用搜索词，切换页面后接着用。
     @Published var query = ""
     private let defaults: UserDefaults
     private var status: NSStatusItem?
