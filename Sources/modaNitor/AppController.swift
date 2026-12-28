@@ -81,7 +81,11 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         }
     }
     /// 占用、历史和磁盘活动共用搜索词，切换页面后接着用。
-    @Published var query = ""
+    @Published var query = "" {
+        didSet {
+            if query != oldValue, writeFocus != nil { writeFocus = nil }
+        }
+    }
     private let defaults: UserDefaults
     private var status: NSStatusItem?
     private var popover: NSPopover?

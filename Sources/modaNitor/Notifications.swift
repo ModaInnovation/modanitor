@@ -74,7 +74,7 @@ final class Notifications: NSObject, ObservableObject, UNUserNotificationCenterD
         }
     }
     @Published private(set) var ignoredWrites: [String: String]
-    private var writeDetector = WriteDetector()
+    private let writeDetector = WriteDetector()
     var onSelectWrites: ((WriteTarget) -> Void)?
     var onOpenPage: ((Page) -> Void)?
 
@@ -85,6 +85,8 @@ final class Notifications: NSObject, ObservableObject, UNUserNotificationCenterD
     private let activateApp: @MainActor () -> Void
     private nonisolated(unsafe) var activeObserver: NSObjectProtocol?
     private var toggleGeneration: [Kind: Int] = [:]
+    private var statusGeneration = 0
+    private var requestGeneration = 0
     private var lastSlow: Date?
     private var announced: Set<String> = []
 
@@ -132,8 +134,30 @@ final class Notifications: NSObject, ObservableObject, UNUserNotificationCenterD
     }
 
     func refreshAuthorizationStatus() async {
+        statusGeneration += 1
+        let generation = statusGeneration
         let status = await client.authorizationStatus()
+        guard generation == statusGeneration else { return }
         denied = (status == .denied)
+    }
+
+    /// 所有提醒共用系统授权。授权结果优先于先前发起的查询，各开关仍独立保存。
+    private func requestPermission() async -> Bool {
+        requestGeneration += 1
+        statusGeneration += 1
+        let generation = requestGeneration
+        do {
+            let granted = try await client.requestAuthorization(options: [.alert, .sound])
+            if generation == requestGeneration {
+                statusGeneration += 1
+                denied = !granted
+            }
+            return granted
+        } catch {
+            diagnostics.recordError(error, category: "notifications", event: "authorization_failed")
+            if generation == requestGeneration { await refreshAuthorizationStatus() }
+            return false
+        }
     }
 
     func binding(for kind: Kind) -> Binding<Bool> {
@@ -162,18 +186,10 @@ final class Notifications: NSObject, ObservableObject, UNUserNotificationCenterD
     }
 
     private func finishEnabling(_ kind: Kind, generation: Int) async {
-        do {
-            let granted = try await client.requestAuthorization(options: [.alert, .sound])
-            guard toggleGeneration[kind] == generation else { return }
-            denied = !granted
-            store(kind, granted)
-        } catch {
-            diagnostics.recordError(error, category: "notifications", event: "authorization_failed")
-            guard toggleGeneration[kind] == generation else { return }
-            await refreshAuthorizationStatus()
-            guard toggleGeneration[kind] == generation else { return }
-            store(kind, false)
-        }
+        guard toggleGeneration[kind] == generation else { return }
+        let granted = await requestPermission()
+        guard toggleGeneration[kind] == generation else { return }
+        store(kind, granted)
     }
 
     private func store(_ kind: Kind, _ on: Bool) {
@@ -210,10 +226,7 @@ final class Notifications: NSObject, ObservableObject, UNUserNotificationCenterD
         content.sound = .default
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         return Task { @MainActor in
-            if let writeAlert, denied || !enabled.contains(Kind.writes.rawValue) || ignoredWrites[writeAlert.target.id] != nil {
-                writeDetector.deliveryFailed(writeAlert)
-                return false
-            }
+            if let writeAlert, !writeDetector.beginDelivery(writeAlert) { return false }
             do {
                 try await client.add(request)
                 return true
@@ -229,16 +242,7 @@ final class Notifications: NSObject, ObservableObject, UNUserNotificationCenterD
 
     @discardableResult
     func sendTestNotification() async -> Bool {
-        let granted: Bool
-        do {
-            granted = try await client.requestAuthorization(options: [.alert, .sound])
-        } catch {
-            diagnostics.recordError(error, category: "notifications", event: "authorization_failed")
-            await refreshAuthorizationStatus()
-            return false
-        }
-        denied = !granted
-        guard granted else { return false }
+        guard await requestPermission() else { return false }
         return await deliver(
             id: Self.testIdentifier,
             title: tr("modaNitor 测试通知", "modaNitor Test Notification"),

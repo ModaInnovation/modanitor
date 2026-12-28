@@ -44,7 +44,7 @@ struct WriteAlert {
     }
 }
 
-struct WriteDetector {
+final class WriteDetector {
     private struct Point {
         let seconds: Double
         let bytes: Double
@@ -52,21 +52,32 @@ struct WriteDetector {
         func coverage(_ rule: WriteRule) -> Double { min(seconds, bytes / rule.bytesPerSecond) }
     }
 
-    private struct Episode {
-        var leaders: Set<ProcessIdentity>
+    private final class Episode {
+        var leaders: Set<ProcessIdentity> = []
         var writers: Set<ProcessIdentity> = []
-        var window: [Point] = []
+        var window: ArraySlice<Point> = []
         var seconds = 0.0
         var bytes = 0.0
         var coverage = 0.0
         var quiet = 0.0
-        var absent = 0.0
+        var below = 0.0
         var announcement: UUID?
+        var submitted = false
 
-        mutating func observe(_ point: Point, rule: WriteRule) -> Bool {
-            let high = point.bytes >= rule.bytesPerSecond * point.seconds
-            quiet = high ? 0 : quiet + point.seconds
-            guard announcement == nil else { return false }
+        func interrupt() {
+            quiet = 0
+            below = 0
+        }
+
+        // 恢复只适用于已提醒事件。接近阈值的抖动需持续一个完整窗口才重新布防。
+        func recovered(_ point: Point, rule: WriteRule) -> Bool {
+            let threshold = rule.bytesPerSecond * point.seconds
+            quiet = point.bytes < threshold * 0.8 ? quiet + point.seconds : 0
+            below = point.bytes < threshold ? below + point.seconds : 0
+            return quiet >= 30 || below >= rule.seconds
+        }
+
+        func observe(_ point: Point, rule: WriteRule) -> Bool {
             window.append(point)
             seconds += point.seconds
             bytes += point.bytes
@@ -78,8 +89,9 @@ struct WriteDetector {
                 coverage -= first.coverage(rule)
                 window.removeFirst()
             }
-            guard high, seconds >= rule.seconds, bytes >= rule.bytesPerSecond * seconds,
-                  coverage >= seconds * 0.8 else { return false }
+            if window.startIndex >= max(128, window.count) { window = ArraySlice(window) }
+            guard point.bytes >= rule.bytesPerSecond * point.seconds, seconds >= rule.seconds,
+                  bytes >= rule.bytesPerSecond * seconds, coverage >= seconds * 0.8 else { return false }
             window = []
             return true
         }
@@ -89,23 +101,29 @@ struct WriteDetector {
     private var skipInterval = false
     private var restored: Set<String> = []
 
-    /// 规则变化后先取得新基线，已提醒的应用仍需实际观测到恢复才重新提醒。
-    mutating func restartObservation() {
-        episodes = episodes.filter { $0.value.announcement != nil }
+    /// 规则变化后丢弃候选和尚未提交的通知，已提交的事件仍需实际观测到恢复。
+    func restartObservation() {
+        episodes = episodes.filter { $0.value.submitted }
         skipInterval = true
     }
 
-    mutating func deliveryFailed(_ alert: WriteAlert) {
+    func beginDelivery(_ alert: WriteAlert) -> Bool {
+        guard let episode = episodes.values.first(where: { $0.announcement == alert.id }) else { return false }
+        episode.submitted = true
+        return true
+    }
+
+    func deliveryFailed(_ alert: WriteAlert) {
         episodes = episodes.filter { $0.value.announcement != alert.id }
     }
 
-    mutating func setIgnored(_ target: WriteTarget, _ ignored: Bool) {
-        episodes = episodes.filter { !target.matches($0.key) }
+    func setIgnored(_ target: WriteTarget, _ ignored: Bool) {
+        episodes = episodes.filter { $0.value.submitted || !target.matches($0.key) }
         if !ignored { restored.insert(target.id) }
     }
 
-    mutating func observe(_ interval: DiskInterval, in snapshot: Snapshot, rule: WriteRule,
-                          ignored: [String: String]) -> [WriteAlert] {
+    func observe(_ interval: DiskInterval, in snapshot: Snapshot, rule: WriteRule,
+                 ignored: [String: String]) -> [WriteAlert] {
         defer {
             skipInterval = false
             restored.removeAll()
@@ -113,9 +131,10 @@ struct WriteDetector {
         let seconds = interval.bucket.seconds
         guard !skipInterval, seconds > 0 else {
             episodes = episodes.filter { $0.value.announcement != nil }
-            for id in episodes.keys { episodes[id]?.quiet = 0 }
+            for episode in episodes.values { episode.interrupt() }
             return []
         }
+        let measuredApps = Set(interval.measured.compactMap { snapshot.ownerByPID[$0.pid] })
         var totals: [String: Double] = [:]
         var writers: [String: Set<ProcessIdentity>] = [:]
         for (process, delta) in interval.bucket.bytes where delta.written > 0 {
@@ -125,47 +144,55 @@ struct WriteDetector {
         var next: [String: Episode] = [:]
         var alerts: [WriteAlert] = []
         for app in snapshot.apps {
+            guard measuredApps.contains(app.id) || episodes[app.id] != nil else { continue }
             let bytes = totals[app.id] ?? 0
             let high = bytes >= rule.bytesPerSecond * seconds
-            guard high || episodes[app.id] != nil else { continue }
             let leaders = Set(app.leaders.map { ProcessIdentity(pid: $0.pid, started: $0.started) })
-            var prior = episodes.removeValue(forKey: app.id)
-            if let old = prior, !leaders.isEmpty, old.leaders.isDisjoint(with: leaders) { prior = nil }
-            if prior == nil {
-                guard high else { continue }
-                let key = WriteTarget.key(app.id)
-                guard ignored[key] == nil, !restored.contains(key) else { continue }
+            var episode = episodes.removeValue(forKey: app.id) ?? Episode()
+            let surviving = episode.writers.filter {
+                interval.unreadable.contains($0) ||
+                (snapshot.processesByPID[$0.pid]?.started == $0.started && snapshot.ownerByPID[$0.pid] == app.id)
             }
-            var episode = prior ?? Episode(leaders: leaders)
+            // 负责进程偶尔漏采时，仍在写入的子进程足以证明是同一事件。
+            let newLeaders = episode.leaders.isDisjoint(with: leaders) && episode.leaders.isDisjoint(with: interval.unreadable)
+            let lostWriters = !episode.writers.isEmpty && episode.announcement == nil
+            if surviving.isEmpty, !episode.leaders.isEmpty, newLeaders || lostWriters {
+                episode = Episode()
+            }
             episode.leaders = leaders
-            episode.absent = 0
-            // 同组空闲进程仍可读时，也不能把写入进程的缺测或计数回退当成已恢复。
-            episode.writers = episode.writers.filter {
-                snapshot.processesByPID[$0.pid]?.started == $0.started && snapshot.ownerByPID[$0.pid] == app.id
-            }
-            // 全部写入进程都消失了，空闲的负责进程不能把两段写入拼成一次异常。
-            if !high, episode.writers.isEmpty, episode.announcement == nil { continue }
-            let missing = episode.writers.contains { !interval.measured.contains($0) || interval.writeResets.contains($0) }
-            let unobserved = !high && episode.writers.isEmpty && !interval.measured.contains { snapshot.ownerByPID[$0.pid] == app.id }
-            if unobserved || (missing && !high) {
-                episode.quiet = 0
+            episode.writers = surviving
+            // 数据不足时，其他进程的可比增量独自达标才可继续。空闲进程不能替缺测者证明恢复。
+            let missing = surviving.contains { !interval.measured.contains($0) || interval.writeResets.contains($0) }
+            let baseline = interval.baselines.contains(app.id) && surviving.isEmpty && bytes == 0
+            if !high && (missing || !measuredApps.contains(app.id) || baseline) {
+                episode.interrupt()
                 if episode.announcement != nil { next[app.id] = episode }
                 continue
             }
-            episode.writers.formUnion(writers[app.id] ?? [])
-            if episode.observe(Point(seconds: seconds, bytes: bytes), rule: rule) {
+            let point = Point(seconds: seconds, bytes: bytes)
+            if let active = writers[app.id] { episode.writers.formUnion(active) }
+            if episode.announcement != nil {
+                if !episode.recovered(point, rule: rule) { next[app.id] = episode }
+                continue
+            }
+            if episode.window.isEmpty, !ignored.isEmpty || !restored.isEmpty {
+                let key = WriteTarget.key(app.id)
+                guard ignored[key] == nil, !restored.contains(key) else { continue }
+            }
+            if episode.observe(point, rule: rule) {
                 let target = WriteTarget(id: WriteTarget.key(app.id), name: app.name)
                 let alert = WriteAlert(target: target, bytes: episode.bytes, seconds: episode.seconds)
                 episode.announcement = alert.id
                 alerts.append(alert)
             }
-            if episode.quiet < 30 { next[app.id] = episode }
+            next[app.id] = episode
         }
-        // 整个应用偶尔漏采时保留去重状态。重启由负责进程身份变化立即识别。
-        for (id, var episode) in episodes where episode.announcement != nil {
-            episode.absent += seconds
-            episode.quiet = 0
-            if episode.absent < 30 { next[id] = episode }
+        // 进程仍在表中但整组读数失败时暂停恢复计时。全部退出后释放身份和事件。
+        for (id, episode) in episodes where episode.announcement != nil {
+            if !episode.leaders.isDisjoint(with: interval.unreadable) || !episode.writers.isDisjoint(with: interval.unreadable) {
+                episode.interrupt()
+                next[id] = episode
+            }
         }
         episodes = next
         return alerts

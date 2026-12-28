@@ -1,5 +1,6 @@
 import AppKit
 import ModaDiagnostics
+import SwiftUI
 import UserNotifications
 import XCTest
 @testable import modaNitor
@@ -30,19 +31,23 @@ private final class Stream {
     var helper: UInt64 = 0
     var started: UInt64 = 1
     var helperStarted: UInt64 = 1
-    var detector = WriteDetector()
+    let detector = WriteDetector()
+    var rule = WriteRule(minutes: 1)
     var notifications: Notifications?
 
     @MainActor @discardableResult
     func tick(_ seconds: Double = 10, rate: Double = 1, helperRate: Double = 0, missing: Bool = false,
-              sleep: Double = 0) -> [WriteAlert] {
+              sleep: Double = 0, omitted: Set<pid_t> = []) -> [WriteAlert] {
         let oldDate = date
         uptime += seconds
         date += seconds + sleep
         total += UInt64((seconds * rate * 1e6).rounded())
         helper += UInt64((seconds * helperRate * 1e6).rounded())
-        let raw = sample([writer(10, missing ? nil : total, started: started),
-                          writer(11, helper, started: helperStarted)], at: uptime)
+        let group = [writer(10, missing ? nil : total, started: started), writer(11, helper, started: helperStarted)]
+        var raw = sample(group.filter { !omitted.contains($0.pid) } + [writer(20, 0)], at: uptime)
+        for process in group where omitted.contains(process.pid) {
+            raw.unreadable.insert(ProcessIdentity(pid: process.pid, started: process.started))
+        }
         let snapshot = readings(raw, after: previous)
         let interval = DiskInterval(raw, since: previous, owners: snapshot.ownerByPID, at: date, previousDate: oldDate)
         previous = raw
@@ -50,7 +55,7 @@ private final class Stream {
             notifications.updateWrites(interval, in: snapshot)
             return []
         }
-        return detector.observe(interval, in: snapshot, rule: WriteRule(minutes: 1), ignored: [:])
+        return detector.observe(interval, in: snapshot, rule: rule, ignored: [:])
     }
 }
 
@@ -86,6 +91,9 @@ final class WriteAlertTests: XCTestCase {
             XCTAssertTrue(stream.tick(15, rate: 0).isEmpty)
         }
         for _ in 0..<10 { XCTAssertTrue(stream.tick(rate: 0.999999).isEmpty) }
+        // 先前的 60 秒也属于滑动窗口，追加一拍后均速已达标。下一组独立检查持续低均速。
+        XCTAssertEqual(stream.tick(1, rate: 2).first?.seconds, 61)
+        stream.tick(30, rate: 0)
         for _ in 0..<6 {
             XCTAssertTrue(stream.tick(1, rate: 2).isEmpty)
             XCTAssertTrue(stream.tick(9, rate: 0.8).isEmpty)
@@ -93,6 +101,63 @@ final class WriteAlertTests: XCTestCase {
         XCTAssertTrue(stream.tick(30, rate: 0).isEmpty)
         for rate in [1.2, 0.9, 1.1, 0.8, 0.9] { XCTAssertTrue(stream.tick(rate: rate).isEmpty) }
         XCTAssertEqual(stream.tick(rate: 1.1).first?.bytes, 60_000_000)
+    }
+
+    func testWholeWindowIncludesLowFirstIntervalAndNearThresholdJitter() {
+        let stream = Stream()
+        stream.tick()
+        stream.tick(rate: 0.99)
+        for _ in 0..<4 { XCTAssertTrue(stream.tick(rate: 1.2).isEmpty) }
+        XCTAssertEqual(stream.tick(rate: 1.2).first?.bytes, 69_900_000)
+        for _ in 0..<6 { XCTAssertTrue(stream.tick(rate: 0.99).isEmpty) }
+        for _ in 0..<5 { XCTAssertTrue(stream.tick().isEmpty) }
+        XCTAssertEqual(stream.tick().count, 1)
+
+        let long = Stream()
+        long.rule = WriteRule()
+        long.tick(0)
+        for step in 1...60 {
+            let rate = [1.2, 1.2, 0.99, 0.99, 0.99, 1.2][(step - 1) % 6]
+            let alerts = long.tick(rate: rate)
+            XCTAssertEqual(alerts.map(\.bytes), step == 30 ? [328_500_000] : [])
+        }
+    }
+
+    func testCoverageAndRateBoundaries() {
+        for (rates, count) in [
+            ([2, 0.6, 0.6, 2, 0.6, 1], 1), ([2, 0.6, 0.6, 2, 0.5999999, 1], 0),
+            ([2, 0.6, 0.6, 2, 0.7, 0.9999999], 0), ([1, 0.9, 0.9, 1, 1.1, 1.0999999], 0)
+        ] {
+            let stream = Stream()
+            stream.tick(0)
+            XCTAssertEqual(rates.flatMap { stream.tick(rate: $0) }.count, count)
+        }
+        let stream = Stream()
+        stream.tick(rate: 100)
+        stream.total = 0
+        stream.tick(rate: 0)
+        for _ in 0..<5 { XCTAssertTrue(stream.tick(rate: 1.2).isEmpty) }
+        XCTAssertEqual(stream.tick(rate: 1.2).count, 1)
+        stream.tick(30, rate: 0.8)
+        for _ in 0..<6 { XCTAssertTrue(stream.tick(rate: 2).isEmpty) }
+        stream.tick(30, rate: 0.799999)
+        for _ in 0..<5 { XCTAssertTrue(stream.tick(rate: 2).isEmpty) }
+        XCTAssertEqual(stream.tick(rate: 2).count, 1)
+    }
+
+    func testMissedLeaderWriterOrGroupCannotRearm() {
+        for omitted: Set<pid_t> in [[10], [11], [10, 11]] {
+            let stream = Stream()
+            stream.tick(0)
+            for _ in 0..<5 { stream.tick(rate: 0, helperRate: 2) }
+            XCTAssertEqual(stream.tick(rate: 0, helperRate: 2).count, 1)
+            stream.tick(rate: 0)
+            for _ in 0..<(omitted.count == 2 ? 10 : 1) { stream.tick(rate: 0, helperRate: 2, omitted: omitted) }
+            for _ in 0..<9 { XCTAssertTrue(stream.tick(rate: 0, helperRate: 2).isEmpty) }
+            stream.tick(30, rate: 0)
+            for _ in 0..<5 { XCTAssertTrue(stream.tick(rate: 0, helperRate: 2).isEmpty) }
+            XCTAssertEqual(stream.tick(rate: 0, helperRate: 2).count, 1)
+        }
     }
 
     func testGapsSleepMissingWriterCounterResetAndPIDReuseBreakCandidate() {
@@ -221,7 +286,7 @@ final class WriteAlertTests: XCTestCase {
 
     func testMuteAndRestoreDoNotResetSameNamedApp() {
         let target = WriteTarget(id: WriteTarget.key(demo), name: "Demo")
-        var detector = WriteDetector()
+        let detector = WriteDetector()
         var previous: RawSample?
         var ignored: [String: String] = [:]
         func tick(_ step: Int) -> [WriteAlert] {
@@ -241,6 +306,80 @@ final class WriteAlertTests: XCTestCase {
         detector.setIgnored(target, false)
         for step in 7...12 { XCTAssertTrue(tick(step).isEmpty) }
         XCTAssertEqual(tick(13).map(\.target), [target])
+    }
+
+    func testQueuedAndSubmittedAlertsAcrossRuleChangesAndMute() async throws {
+        let target = WriteTarget(id: WriteTarget.key(demo), name: "Demo")
+        let client = MockNotificationClient()
+        let notifications = Notifications(defaults: defaults, client: client)
+        notifications.writeRule = WriteRule(minutes: 1)
+        await notifications.setEnabled(.writes, true)
+        let stream = Stream()
+        stream.notifications = notifications
+        for _ in 0..<7 { stream.tick(rate: 2) }
+        notifications.writeRule = WriteRule(megabytes: 1.5, minutes: 1)
+        for _ in 0..<7 { stream.tick(rate: 2) }
+        notifications.setIgnored(target, true)
+        notifications.setIgnored(target, false)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertTrue(client.addedRequests.isEmpty)
+        for _ in 0..<7 { stream.tick(rate: 2) }
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(client.addedRequests.count, 1)
+        notifications.setIgnored(target, true)
+        for _ in 0..<8 { stream.tick(rate: 2) }
+        notifications.setIgnored(target, false)
+        for _ in 0..<7 { stream.tick(rate: 2) }
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(client.addedRequests.count, 1)
+        stream.tick(30, rate: 0)
+        for _ in 0..<6 { stream.tick(rate: 2) }
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(client.addedRequests.count, 2)
+    }
+
+    func testMountedDiskSearchClearsOnResponseAndManualSearchReleasesFocus() async throws {
+        _ = NSApplication.shared
+        let client = MockNotificationClient()
+        let notifications = Notifications(defaults: defaults, client: client, activateApp: {})
+        let monitor = Monitor(defaults: defaults, logURL: folder.appendingPathComponent("log"),
+                              historyURL: folder.appendingPathComponent("history.sqlite"),
+                              workspaceNotificationCenter: NotificationCenter()) { previous, _, _, _, now in
+            let t = UInt64(now.timeIntervalSince(start))
+            let raw = sample([writer(10, t * 500_000), writer(11, t * 1_500_000), writer(20, t * 100_000)], at: Double(t))
+            return (raw, readings(raw, after: previous), false)
+        }
+        let controller = AppController(monitor: monitor, defaults: defaults, notifications: notifications)
+        notifications.onOpenPage = { [weak controller] in controller?.page = $0 }
+        controller.page = .disk
+        controller.query = "PID 20"
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 790, height: 720),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: SettingsView(controller: controller, monitor: monitor))
+        window.contentView = host
+        func render() async throws {
+            try await Task.sleep(for: .milliseconds(150))
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+        }
+        await monitor.tick(now: start)
+        await monitor.tick(now: start + 10)
+        try await render()
+        let target = WriteTarget(id: WriteTarget.key(demo), name: "Demo")
+        notifications.handleNotificationResponse(identifier: "writes:\(UUID()):\(target.id)", title: target.name)
+        try await render()
+        XCTAssertEqual(controller.writeFocus, target)
+        XCTAssertEqual(controller.query, "")
+        let report = DiskReport(total: monitor.disk.today, buckets: monitor.disk.recent, end: start + 10)
+        let apps = DiskApp.ranked(report, measured: monitor.disk.measured, names: [:], query: controller.query,
+                                  column: .writeRate, ascending: false, focus: controller.writeFocus)
+        XCTAssertEqual(apps.map(\.id), [demo])
+        XCTAssertEqual(Set(apps.first?.processes.map(\.id.identity.pid) ?? []), [10, 11])
+        XCTAssertEqual(DiskChart(report: report, range: .live, app: apps.first, process: nil).total.written, 20e6)
+        controller.query = "PID 20"
+        try await render()
+        XCTAssertNil(controller.writeFocus)
+        await monitor.stop()?.value
     }
 
     func testMonitorWakeDeliveryAndRoutingToExactAppAfterExit() async throws {

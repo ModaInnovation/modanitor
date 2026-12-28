@@ -50,7 +50,6 @@ struct DiskPage: View {
             history = nil
         }
         .onChange(of: query) { _, _ in
-            focus = nil
             expanded = nil
             selected = nil
         }

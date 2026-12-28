@@ -92,6 +92,8 @@ struct RawSample: Sendable {
     let swapUsed: UInt64
     let memoryUsed: UInt64
     let estimatedUptimeNanos: UInt64?
+    /// 仍在进程表中但本拍未读到数据。只保留身份，避免将漏采误判为退出。
+    var unreadable: Set<ProcessIdentity> = []
 
     init(
         uptimeNanos: UInt64,
@@ -225,6 +227,7 @@ enum Sampler {
         let sampledUptime = uptimeNanos()
         let sampledHostTicks = hostTicks()
         var processes: [pid_t: ProcessReading] = [:]
+        var unreadable: Set<ProcessIdentity> = []
         for entry in table {
             let identity = ProcessIdentity(pid: entry.pid, started: entry.started)
             let reading: (cpu: UInt64, memory: UInt64)
@@ -255,6 +258,7 @@ enum Sampler {
                 source = .ps
                 cachedCores = cached.cores
             } else {
+                if entry.uid == myUID || myUID == 0 { unreadable.insert(identity) }
                 continue
             }
             let owner = responsible(entry.pid)
@@ -267,7 +271,7 @@ enum Sampler {
             )
         }
         let sampleEstimatedUptime = ranPS ? sampledUptime : psCache?.uptimeNanos
-        return RawSample(
+        var sample = RawSample(
             uptimeNanos: sampledUptime,
             processes: processes,
             hostTicks: sampledHostTicks,
@@ -276,6 +280,8 @@ enum Sampler {
             memoryUsed: memoryUsed,
             estimatedUptimeNanos: sampleEstimatedUptime
         )
+        sample.unreadable = unreadable
+        return sample
     }
 
     /// 当前仍是同一个进程才返回 true。退出进程前必须复查。
