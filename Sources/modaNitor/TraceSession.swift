@@ -1,5 +1,6 @@
 import Foundation
 import ModaAppCore
+import os
 
 @MainActor
 final class FileTrace: ObservableObject {
@@ -138,6 +139,13 @@ struct TraceSession {
         } catch { return failed }
     }
 
+    private static func queuedBytes(_ peer: Int32) -> Int? {
+        var bytes: Int32 = 0
+        var length = socklen_t(MemoryLayout.size(ofValue: bytes))
+        guard getsockopt(peer, SOL_SOCKET, SO_NREAD, &bytes, &length) == 0, bytes >= 0 else { return nil }
+        return Int(bytes)
+    }
+
     func collect(_ peer: Int32, duration: Duration = .seconds(Self.seconds),
                  update: @MainActor (TraceReport) -> Void) async -> TraceReport {
         var events = TraceEvents(members: members)
@@ -150,32 +158,74 @@ struct TraceSession {
         }
         let start = ContinuousClock.now
         let deadline = start + duration
+        // 截止信号独立于界面刷新和解析。与非阻塞读取互斥，只记录一次当时已排队的字节数。
+        let cutoff = OSAllocatedUnfairLock<Int?>(initialState: nil)
+        @Sendable func stopInput() -> Int {
+            cutoff.withLock { frozen in
+                if let frozen { return frozen }
+                let bytes = Self.queuedBytes(peer) ?? -1
+                let count = shutdown(peer, SHUT_WR) == 0 ? bytes : -1
+                frozen = count
+                return count
+            }
+        }
+        let timeout = Task.detached(priority: .userInitiated) {
+            try await Task.sleep(until: deadline, clock: .continuous)
+            _ = stopInput()
+        }
+        defer {
+            timeout.cancel()
+            _ = stopInput()
+        }
+        let finishBy = deadline + .milliseconds(250)
+        var remaining: Int?
         var publish = start, verify = start
         var buffer = [UInt8](repeating: 0, count: 32768)
         var pending = Data()
         while !Task.isCancelled {
             let now = ContinuousClock.now
-            if now >= deadline { events.report.status = .completed; return events.report }
+            if remaining == nil, now >= deadline {
+                remaining = min(stopInput(), 128 * 1024)
+                verify = now
+            }
             if now >= verify {
                 guard alive else { events.report.status = .exited; return events.report }
                 verify = now + .milliseconds(100)
             }
-            if now >= publish {
+            let count: Int
+            if let bytes = remaining {
+                guard bytes > 0, now < finishBy else {
+                    let complete = bytes == 0 && pending.isEmpty && Self.queuedBytes(peer) == 0
+                    events.report.status = complete ? .completed : .limited
+                    return events.report
+                }
+                count = recv(peer, &buffer, min(bytes, buffer.count), MSG_DONTWAIT)
+                guard count > 0 else { events.report.status = .limited; return events.report }
+                remaining = bytes - count
+            } else if now >= publish {
                 events.report.status = .running(Self.seconds - Int((now - start).components.seconds))
                 await update(events.report)
                 publish = now + .milliseconds(500)
-            }
-            guard let ready = try? readable(peer) else { events.report.status = .failed; return events.report }
-            if !ready { continue }
-            let count = read(peer, &buffer, buffer.count)
-            guard count > 0 else {
-                events.report.status = now >= deadline - .milliseconds(250) ? .completed : .failed
-                return events.report
+                continue
+            } else {
+                guard let ready = try? readable(peer) else { events.report.status = .failed; return events.report }
+                if !ready { continue }
+                guard let received = cutoff.withLockUnchecked({ frozen -> Int? in
+                    guard frozen == nil, ContinuousClock.now < deadline else { return nil }
+                    return recv(peer, &buffer, buffer.count, MSG_DONTWAIT)
+                }) else { continue }
+                guard received > 0 else {
+                    events.report.status = pending.isEmpty && now < deadline - .milliseconds(250) ? .failed : .limited
+                    return events.report
+                }
+                count = received
             }
             autoreleasepool {
                 pending.append(contentsOf: buffer.prefix(count))
                 while let end = pending.firstIndex(of: 10) {
-                    guard end - pending.startIndex <= 4096, let line = String(data: pending[..<end], encoding: .utf8) else {
+                    if Task.isCancelled { break }
+                    guard ContinuousClock.now < finishBy, end - pending.startIndex <= 4096,
+                          let line = String(data: pending[..<end], encoding: .utf8) else {
                         events.report.status = .limited
                         break
                     }
@@ -185,7 +235,7 @@ struct TraceSession {
                 }
             }
             if events.report.status == .limited { return events.report }
-            if pending.count > 4096 { events.report.status = .failed; return events.report }
+            if pending.count > 4096 && !Task.isCancelled { events.report.status = .limited; return events.report }
         }
         events.report.status = .stopped
         return events.report

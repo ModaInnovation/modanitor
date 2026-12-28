@@ -4,7 +4,22 @@ import XCTest
 
 final class FileTraceTests: XCTestCase {
     private let app = "/Applications/Editor.app"
-    private let path = "/tmp/测试 文件/Small Cache.db"
+    private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+
+    private func file(_ name: String) throws -> (path: String, fd: Int32) {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(name)
+        let fd = open(url.path, O_CREAT | O_EXCL | O_RDWR, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        addTeardownBlock {
+            close(fd)
+            unlink(url.path)
+            rmdir(url.deletingLastPathComponent().path)
+        }
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        XCTAssertEqual(fcntl(fd, F_GETPATH, &path), 0)
+        return (String(cString: path), fd)
+    }
 
     private func reading(_ pid: pid_t) throws -> ProcessReading {
         var info = proc_bsdinfo()
@@ -39,29 +54,34 @@ final class FileTraceTests: XCTestCase {
     }
 
     func testOpenIsNotIOAndFDReuseDoesNotMixPaths() throws {
+        let (path, fd) = try file("测试 文件.db")
+        let other = try file("测试 文件.db ")
         var events = TraceEvents(members: [try reading(getpid())])
-        events.consume(event("open", "F=4        (RW__________)     \(path)"))
+        events.consume(event("open", "F=\(fd)        (RW__________)     \(path)"))
         XCTAssertTrue(events.report.rows.isEmpty)
-        events.consume(event("write", "F=4  [  5]"))
+        events.consume(event("write", "F=\(fd)  [  5]"))
         events.consume(event("WrData", "D=0x00001 B=0x1000 /dev/disk1"))
-        events.consume(event("pwrite", "F=4    B=0x1000     O=0x00000000"))
-        events.consume(event("read", "F=4    B=0x0", time: "10:20:31"))
-        events.consume(event("close", "F=4"))
-        events.consume(event("write", "F=4    B=0xffff"))
-        events.consume(event("openat", "F=4        (R___________)     [-2]//tmp/另一个.txt"))
-        events.consume(event("readv", "F=4    B=0x21"))
-        events.consume(event("writev", "F=4    B=?"))
-        events.consume(event("pwrite", "F=4    B=0xff", thread: .max))
+        events.consume(event("pwrite", "F=\(fd)    B=0x1000     O=0x00000000"))
+        events.consume(event("read", "F=\(fd)    B=0x0", time: "10:20:31"))
+        XCTAssertEqual(dup2(other.fd, fd), fd)
+        events.consume(event("write", "F=\(fd)    B=0x1"))
+        events.consume(event("close", "F=\(fd)"))
+        events.consume(event("write", "F=\(fd)    B=0xffff"))
+        events.consume(event("openat", "F=\(fd)        (R___________)     [-2]/\(other.path)"))
+        events.consume(event("readv", "F=\(fd)    B=0x21"))
+        events.consume(event("writev", "F=\(fd)    B=?"))
+        events.consume(event("pwrite", "F=\(fd)    B=0xff", thread: .max))
+        XCTAssertEqual(events.report.rows.count, 2)
         let first = try XCTUnwrap(events.report.rows.values.first { $0.id.path == path })
         XCTAssertEqual(first.read.calls, 1)
         XCTAssertEqual(first.read.bytes, 0)
         XCTAssertEqual(first.write.calls, 1)
         XCTAssertEqual(first.write.bytes, 4096)
         XCTAssertEqual(first.last, "10:20:31")
-        let second = try XCTUnwrap(events.report.rows.values.first { $0.id.path == "/tmp/另一个.txt" })
+        let second = try XCTUnwrap(events.report.rows.values.first { $0.id.path == other.path })
         XCTAssertEqual(second.read.bytes, 33)
         XCTAssertNil(second.write.bytes)
-        XCTAssertEqual(events.report.unattributed, 2)
+        XCTAssertEqual(events.report.unattributed, 3)
         for ascending in [false, true] {
             XCTAssertTrue(TraceColumn.writeBytes.before(first, second, ascending: ascending))
         }
@@ -70,11 +90,34 @@ final class FileTraceTests: XCTestCase {
         XCTAssertEqual(events.report.status, .limited)
     }
 
+    func testUnavailableReplacedAndSpecialFilesAreUnattributed() throws {
+        let (path, fd) = try file("短时文件")
+        let special = open("/dev/null", O_WRONLY)
+        defer { close(special) }
+        XCTAssertGreaterThanOrEqual(special, 0)
+        var events = TraceEvents(members: [try reading(getpid())])
+        events.snapshotDescriptors()
+        events.consume(event("write", "F=\(special) B=0x1"))
+        events.consume(event("open", "F=\(special) (W____) /dev/null"))
+        events.consume(event("write", "F=\(special) B=0x1"))
+        XCTAssertEqual(unlink(path), 0)
+        let replacement = try file("短时文件")
+        XCTAssertEqual(dup2(replacement.fd, fd), fd)
+        events.consume(event("write", "F=\(fd) B=0x1"))
+        let closed = dup(fd)
+        XCTAssertEqual(close(closed), 0)
+        events.consume(event("open", "F=\(closed) (W____) \(path)"))
+        events.consume(event("write", "F=\(closed) B=0x1"))
+        XCTAssertTrue(events.report.rows.isEmpty)
+        XCTAssertEqual(events.report.unattributed, 4)
+        events.consume(event("open", "F=\(replacement.fd) (W____) \(path)"))
+        events.consume(event("dup2", "F=\(replacement.fd)   F=\(fd)"))
+        events.consume(event("write", "F=\(fd) B=0x1"))
+        XCTAssertEqual(events.report.rows.values.first?.write.calls, 1)
+    }
+
     func testRepeatedOverwriteOnExistingDescriptor() throws {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("小 文件 \(UUID())")
-        let fd = open(url.path, O_CREAT | O_EXCL | O_RDWR, 0o600)
-        guard fd >= 0 else { return XCTFail("open") }
-        defer { close(fd); unlink(url.path) }
+        let (path, fd) = try file("小 文件")
         let data = [UInt8](repeating: 42, count: 4096)
         XCTAssertEqual(write(fd, data, data.count), data.count)
         var events = TraceEvents(members: [try reading(getpid())])
@@ -84,20 +127,25 @@ final class FileTraceTests: XCTestCase {
             XCTAssertEqual(count, data.count)
             events.consume(event("pwrite", "F=\(fd)  B=0x\(String(count, radix: 16)) O=0x00000000"))
         }
-        let row = try XCTUnwrap(events.report.rows.values.first { $0.id.path.hasSuffix(url.lastPathComponent) })
+        let row = try XCTUnwrap(events.report.rows.values.first { $0.id.path == path })
         XCTAssertEqual(lseek(fd, 0, SEEK_END), 4096)
         XCTAssertEqual(row.write.calls, 8)
         XCTAssertEqual(row.write.bytes, 32768)
         XCTAssertEqual(row.read.calls, 0)
     }
 
-    private func sleeper() throws -> (Process, TraceSession) {
-        let child = try Process.run(URL(fileURLWithPath: "/bin/sleep"), arguments: ["10"])
+    private func sleeper(output: Int32? = nil) throws -> (Process, TraceSession) {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["10"]
+        if let output { child.standardOutput = FileHandle(fileDescriptor: output, closeOnDealloc: false) }
+        try child.run()
         return (child, TraceSession(members: [try reading(child.processIdentifier)]))
     }
 
     func testSameNamedProcessesUseTheirOwnThreadsAndFDs() throws {
-        let children = try (0..<3).map { _ in try sleeper().0 }
+        let outputs = try (0..<3).map { try file("file \($0)") }
+        let children = try outputs.map { try sleeper(output: $0.fd).0 }
         defer { for child in children { child.terminate() } }
         let members = try children.prefix(2).map { try reading($0.processIdentifier) }
         var events = TraceEvents(members: members)
@@ -105,19 +153,20 @@ final class FileTraceTests: XCTestCase {
             var thread: UInt64 = 0
             // XNU 的 PROC_PIDLISTTHREADIDS 只用于取得测试子进程的真实线程 ID。
             XCTAssertEqual(proc_pidinfo(child.processIdentifier, 28, 0, &thread, 8), 8)
-            events.consume(event("open", "F=5   (RW____)  /tmp/file \(index)", thread: thread))
-            events.consume(event("write", "F=5   B=0x100", thread: thread))
+            events.consume(event("open", "F=1   (RW____)  \(outputs[index].path)", thread: thread))
+            events.consume(event("write", "F=1   B=0x100", thread: thread))
         }
         XCTAssertEqual(events.report.rows.count, 2)
         for (index, member) in members.enumerated() {
-            let key = TraceFile(path: "/tmp/file \(index)", process: "sleep", pid: member.pid)
+            let key = TraceFile(path: outputs[index].path, process: "sleep", pid: member.pid)
             XCTAssertEqual(events.report.rows[key]?.write.bytes, 256)
         }
         XCTAssertEqual(events.report.unattributed, 1)
     }
 
     func testSplitRecordsAndEarlyDisconnectKeepObservedCounts() async throws {
-        let (child, session) = try sleeper()
+        let (path, fd) = try file("测试 文件")
+        let (child, session) = try sleeper(output: fd)
         defer { child.terminate() }
         var tid: UInt64 = 0
         XCTAssertEqual(proc_pidinfo(child.processIdentifier, 28, 0, &tid, 8), 8)
@@ -130,8 +179,8 @@ final class FileTraceTests: XCTestCase {
             await session.collect(peer) { _ in started.fulfill() }
         }
         await fulfillment(of: [started], timeout: 2)
-        let open = event("open", "F=8      (RW___________)    \(path)", thread: tid)
-        let writeCall = event("pwrite", "F=8   B=0x1000     O=0x00000000", thread: tid)
+        let open = event("open", "F=1      (RW___________)    \(path)", thread: tid)
+        let writeCall = event("pwrite", "F=1   B=0x1000     O=0x00000000", thread: tid)
         let bytes = Array((open + "\n" + String(repeating: writeCall + "\n", count: 128)).utf8)
         let split = try XCTUnwrap(bytes.firstIndex { $0 > 127 }) + 1
         for chunk in [bytes[..<split], bytes[split...]] {
@@ -143,6 +192,29 @@ final class FileTraceTests: XCTestCase {
         XCTAssertEqual(report.rows.values.first?.id.path, path)
         XCTAssertEqual(report.rows.values.first?.write.calls, 128)
         XCTAssertEqual(report.rows.values.first?.write.bytes, 128 * 4096)
+    }
+
+    func testDeadlineCountsOnlyCompleteQueuedRecordsOnce() async throws {
+        let (_, fd) = try file("末段")
+        let (child, session) = try sleeper(output: fd)
+        defer { child.terminate() }
+        var tid: UInt64 = 0
+        XCTAssertEqual(proc_pidinfo(child.processIdentifier, 28, 0, &tid, 8), 8)
+        let line = event("pwrite", "F=1 B=0x10", thread: tid) + "\n"
+        for suffix in ["", String(line.prefix(12))] {
+            var pair = [Int32](repeating: -1, count: 2)
+            XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair), 0)
+            defer { close(pair[0]); close(pair[1]) }
+            let bytes = Array((String(repeating: line, count: 32) + suffix).utf8)
+            XCTAssertEqual(send(pair[1], bytes, bytes.count, MSG_DONTWAIT), bytes.count)
+            let report = await session.collect(pair[0], duration: .zero) { _ in XCTFail() }
+            XCTAssertEqual(report.status, suffix.isEmpty ? .completed : .limited)
+            XCTAssertEqual(report.rows.values.first?.write.calls, 32)
+            XCTAssertEqual(report.rows.values.first?.write.bytes, 512)
+            var byte: UInt8 = 0
+            XCTAssertEqual(read(pair[1], &byte, 1), 1)
+            XCTAssertEqual(recv(pair[1], &byte, 1, MSG_DONTWAIT), 0)
+        }
     }
 
     func testCancelDuringAuthorizationStopsLauncher() async throws {

@@ -47,7 +47,7 @@ struct TraceSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 let count = trace.report.unattributed
                 if count > 0 {
-                    Text(tr("另有 \(count) 次读写无法确认进程或路径，已略过。", "\(count) other calls omitted because the process or path could not be verified."))
+                    Text(tr("另有 \(count) 次读写无法归属到进程和普通文件，已略过。", "\(count) other calls omitted because the process or regular file could not be verified."))
                         .foregroundStyle(ModaTheme.warning)
                 }
                 Text(tr("只追踪开始时当前用户的进程，任一退出即停止。按路径和进程汇总成功的读写调用，含缓存和重复覆盖。内存映射和短时活动可能漏计。— 表示字节数未知。",
@@ -70,7 +70,7 @@ struct TraceSheet: View {
         case .exited: tr("进程已退出或发生变化", "Process exited or changed")
         case .denied: tr("授权已取消、被拒绝或超时", "Approval canceled, denied or timed out")
         case .failed: tr("系统追踪不可用或中断，请重试", "Trace unavailable or interrupted. Try again.")
-        case .limited: tr("已达采集上限，结果不完整", "Trace limit reached. Partial results.")
+        case .limited: tr("采集受限，结果不完整", "Partial trace results")
         case .tooMany: tr("超过 128 个进程，请选择单个 PID", "Over 128 processes. Select one PID.")
         }
     }
