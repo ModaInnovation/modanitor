@@ -92,8 +92,10 @@ struct RawSample: Sendable {
     let swapUsed: UInt64
     let memoryUsed: UInt64
     let estimatedUptimeNanos: UInt64?
-    /// 仍在进程表中但本拍未读到数据。只保留身份，避免将漏采误判为退出。
+    /// 仍在进程表中但本拍未读到数据，避免将漏采误判为退出。
     var unreadable: Set<ProcessIdentity> = []
+    /// 按子进程 PID 保存本拍仍可核实的负责进程，不补造资源读数。
+    var unreadableOwners: [pid_t: (identity: ProcessIdentity, path: String)] = [:]
 
     init(
         uptimeNanos: UInt64,
@@ -227,7 +229,7 @@ enum Sampler {
         let sampledUptime = uptimeNanos()
         let sampledHostTicks = hostTicks()
         var processes: [pid_t: ProcessReading] = [:]
-        var unreadable: Set<ProcessIdentity> = []
+        var unreadable: [pid_t: ProcessTableEntry] = [:]
         for entry in table {
             let identity = ProcessIdentity(pid: entry.pid, started: entry.started)
             let reading: (cpu: UInt64, memory: UInt64)
@@ -258,7 +260,7 @@ enum Sampler {
                 source = .ps
                 cachedCores = cached.cores
             } else {
-                if entry.uid == myUID || myUID == 0 { unreadable.insert(identity) }
+                if entry.uid == myUID || myUID == 0 { unreadable[entry.pid] = entry }
                 continue
             }
             let owner = responsible(entry.pid)
@@ -280,7 +282,17 @@ enum Sampler {
             memoryUsed: memoryUsed,
             estimatedUptimeNanos: sampleEstimatedUptime
         )
-        sample.unreadable = unreadable
+        if !unreadable.isEmpty {
+            sample.unreadable = Set(unreadable.values.map { ProcessIdentity(pid: $0.pid, started: $0.started) })
+            for child in processes.values {
+                guard let owner = unreadable[child.responsible], owner.uid == child.uid,
+                      owner.started > 0, owner.started <= child.started else { continue }
+                // 沿用按 PID、启动时间和名称查找的路径缓存，负责关系以本拍为准。
+                let identity = ProcessIdentity(pid: owner.pid, started: owner.started)
+                let path = executablePath(owner.pid, owner.started, owner.name) ?? owner.name
+                sample.unreadableOwners[child.pid] = (identity, path)
+            }
+        }
         return sample
     }
 

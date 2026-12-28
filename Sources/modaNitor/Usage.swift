@@ -16,6 +16,8 @@ struct AppUsage: Identifiable, Equatable, Sendable {
     let bundlePath: String?
     /// 负责进程，也就是真正打开这一组的进程。
     let leaders: [ProcessReading]
+    /// 无读数的负责进程只参与身份核对，不能将其子进程当成退出目标。
+    var unreadableLeaders: Set<ProcessIdentity> = []
     let count: Int
     let memory: UInt64
     /// 占用的处理器核心数。
@@ -175,14 +177,15 @@ enum Usage {
         var owners: [pid_t: String] = [:]
         for process in processes.values {
             coresByPID[process.pid] = cores(process)
-            let leader = processes[process.responsible] ?? process
-            let key = outermostBundle(leader.path) ?? leader.path
+            let path = processes[process.responsible]?.path ?? current.unreadableOwners[process.pid]?.path ?? process.path
+            let key = outermostBundle(path) ?? path
             members[key, default: []].append(process)
             owners[process.pid] = key
         }
 
         let apps = members.map { key, list -> AppUsage in
             var leaders: [ProcessReading] = []
+            var unreadableLeaders: Set<ProcessIdentity> = []
             var largest = list[0]
             var memory: UInt64 = 0
             var coresTotal = 0.0
@@ -196,7 +199,9 @@ enum Usage {
                 if baseName(process.path) == vmExecutable { vmMemory += process.memory }
                 if process.estimated { estimated = true }
                 if (process.memory, process.pid) > (largest.memory, largest.pid) { largest = process }
-                if process.responsible == process.pid || processes[process.responsible] == nil {
+                if let owner = current.unreadableOwners[process.pid] {
+                    unreadableLeaders.insert(owner.identity)
+                } else if process.responsible == process.pid || processes[process.responsible] == nil {
                     leaders.append(process)
                 }
                 let name = processName(process.path)
@@ -214,6 +219,7 @@ enum Usage {
                 name: bundle.flatMap(bundleName) ?? baseName(key),
                 bundlePath: bundle,
                 leaders: leaders,
+                unreadableLeaders: unreadableLeaders,
                 count: list.count,
                 memory: memory,
                 cores: coresTotal,

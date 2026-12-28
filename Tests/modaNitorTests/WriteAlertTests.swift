@@ -160,6 +160,38 @@ final class WriteAlertTests: XCTestCase {
         }
     }
 
+    func testUnreadableOwnerKeepsExternalHelperSeparateFromIndependentTool() {
+        let detector = WriteDetector()
+        let host = "/Synthetic/Host.app"
+        let rates: [pid_t: UInt64] = [10: 0, 11: 2_000_000, 20: 990_000]
+        var previous: RawSample?
+        for second in stride(from: UInt64(0), through: 130, by: 10) {
+            // 第 50、60 秒仅负责进程缺测。第 70 秒整组重启并复用两个 PID。
+            let table = rates.keys.map { pid in
+                ProcessTableEntry(pid: pid, ppid: 1, uid: 501, started: second >= 70 && pid != 20 ? 2 : 1,
+                                  name: pid == 10 ? "Host" : "Tool")
+            }
+            let raw = Sampler.take(myUID: 501, table: table, exactUsage: { pid in
+                if pid == 10, second == 50 || second == 60 { return nil }
+                return (0, 0, DiskCounters(read: 0, written: second * rates[pid]!))
+            }, taskInfoUsage: { _ in nil }, estimatedUsage: { [:] },
+            executablePath: { _, _, name in "/Synthetic/\(name).app/\(name)" }, responsible: { $0 == 11 ? 10 : $0 },
+            uptimeNanos: { second * 1_000_000_000 }, hostTicks: { (0, 0) }, pressure: .normal, swapUsed: 0)
+            let snapshot = readings(raw, after: previous)
+            XCTAssertEqual(snapshot.ownerByPID[11], host)
+            XCTAssertEqual(snapshot.ownerByPID[20], "/Synthetic/Tool.app")
+            if raw.processes[10] == nil {
+                XCTAssertTrue(snapshot.apps.first { $0.id == host }?.leaders.isEmpty == true)
+            }
+            let interval = DiskInterval(raw, since: previous, owners: snapshot.ownerByPID, at: start + Double(second))
+            let alerts = detector.observe(interval, in: snapshot, rule: WriteRule(minutes: 1), ignored: [:])
+            let shouldNotify = second == 60 || second == 130
+            XCTAssertEqual(alerts.map(\.target.name), shouldNotify ? ["Host"] : [])
+            if shouldNotify { XCTAssertEqual(alerts.first?.bytes, 120_000_000) }
+            previous = raw
+        }
+    }
+
     func testGapsSleepMissingWriterCounterResetAndPIDReuseBreakCandidate() {
         for interruption in 0...4 {
             let stream = Stream()

@@ -147,7 +147,8 @@ final class WriteDetector {
             guard measuredApps.contains(app.id) || episodes[app.id] != nil else { continue }
             let bytes = totals[app.id] ?? 0
             let high = bytes >= rule.bytesPerSecond * seconds
-            let leaders = Set(app.leaders.map { ProcessIdentity(pid: $0.pid, started: $0.started) })
+            var leaders = app.unreadableLeaders
+            for leader in app.leaders { leaders.insert(ProcessIdentity(pid: leader.pid, started: leader.started)) }
             var episode = episodes.removeValue(forKey: app.id) ?? Episode()
             let surviving = episode.writers.filter {
                 interval.unreadable.contains($0) ||
