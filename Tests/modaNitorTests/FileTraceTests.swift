@@ -90,6 +90,49 @@ final class FileTraceTests: XCTestCase {
         XCTAssertEqual(events.report.status, .limited)
     }
 
+    func testRelativeOpensAfterSnapshotRequireTheCorrectDirectory() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let child = Process(), input = Pipe(), output = Pipe()
+        child.executableURL = URL(fileURLWithPath: "/bin/bash")
+        child.environment = [:]
+        child.currentDirectoryURL = directory
+        child.arguments = ["-c", #"read go && exec 5>'中文 db' 6>'中文 db ' 7<. 8<.. && echo ready && read stop"#]
+        child.standardInput = input
+        child.standardOutput = output
+        try child.run()
+        defer {
+            try? input.fileHandleForWriting.close()
+            child.waitUntilExit()
+        }
+        let pid = child.processIdentifier
+        var events = TraceEvents(members: [try reading(pid)])
+        events.snapshotDescriptors()
+        try input.fileHandleForWriting.write(contentsOf: Data("go\n".utf8))
+        XCTAssertEqual(output.fileHandleForReading.availableData, Data("ready\n".utf8))
+        var tid: UInt64 = 0
+        XCTAssertEqual(proc_pidinfo(pid, 28, 0, &tid, 8), 8)
+        func record(_ call: String, _ fd: Int, _ name: String) {
+            events.consume(event(call, "F=\(fd)        (RWC__E_____X___)  \(name)", thread: tid))
+            events.consume(event("pwrite", "F=\(fd)    B=0x4", thread: tid))
+        }
+        record("open", 5, "中文 db")
+        record("open", 6, "中文 db")
+        record("openat", 5, "[-2]/./中文 db")
+        record("openat", 6, "[7]/中文 db ")
+        record("open", 5, "other/中文 db")
+        record("openat", 5, "[8]/中文 db")
+        record("openat", 6, "[5]/中文 db ")
+        record("openat", 6, "中文 db ")
+        XCTAssertEqual(events.report.unattributed, 4)
+        XCTAssertEqual(events.report.rows.count, 2)
+        let base = try XCTUnwrap(DevAttribution.workingDirectory(for: pid))
+        for name in ["中文 db", "中文 db "] {
+            let row = try XCTUnwrap(events.report.rows.values.first { $0.id.path == base + "/" + name })
+            XCTAssertEqual(row.write.bytes, 8)
+        }
+    }
+
     func testUnavailableReplacedAndSpecialFilesAreUnattributed() throws {
         let (path, fd) = try file("短时文件")
         let special = open("/dev/null", O_WRONLY)
