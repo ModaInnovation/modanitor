@@ -69,7 +69,7 @@ struct SettingsView: View {
             switch controller.page {
             case .usage: UsagePage(controller: controller, monitor: monitor)
             case .history: HistoryPage(controller: controller, monitor: monitor, historyClock: monitor.historyClock)
-            case .disk: DiskPage(monitor: monitor, clock: monitor.historyClock, query: $controller.query)
+            case .disk: DiskPage(monitor: monitor, clock: monitor.historyClock, trace: controller.fileTrace, query: $controller.query)
             case .sleep: SleepPage(controller: controller, monitor: monitor)
             case .power: PowerPage(monitor: monitor)
             case .slowdowns: SlowdownPage(monitor: monitor)

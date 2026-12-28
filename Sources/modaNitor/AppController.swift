@@ -57,10 +57,14 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     static var appIcon: NSImage { NSApplication.shared.applicationIconImage }
 
     let monitor: Monitor
+    let fileTrace = FileTrace()
     let notifications = Notifications()
     let loginItem = LoginItemController()
     @Published var page: Page = .usage {
-        didSet { window?.title = page.title }
+        didSet {
+            if page != .disk { fileTrace.target = nil }
+            window?.title = page.title
+        }
     }
     @Published var expandedApp: String?
     @Published var expandedHistory: String?
@@ -117,7 +121,14 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }
-        guard let flushTask = monitor.stop() else { return .terminateNow }
+        fileTrace.target = nil
+        let trace = fileTrace.task
+        let history = monitor.stop()
+        guard trace != nil || history != nil else { return .terminateNow }
+        let flushTask = Task {
+            await trace?.value
+            if let history { await history.value }
+        }
         terminating = true
         Task { @MainActor in
             let flushed = await Self.waitForShutdown(flushTask)
@@ -127,7 +138,11 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         return .terminateLater
     }
 
-    func applicationWillTerminate(_ notification: Notification) { terminating = true; _ = monitor.stop() }
+    func applicationWillTerminate(_ notification: Notification) {
+        fileTrace.target = nil
+        terminating = true
+        _ = monitor.stop()
+    }
 
     static func waitForShutdown(_ task: Task<Void, Never>, timeout: Duration = .seconds(2)) async -> Bool {
         await withCheckedContinuation { continuation in
@@ -215,6 +230,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
                 tabCount: Page.allCases.count,
                 onSelectTabIndex: { [weak self] in self?.page = Page.allCases[$0] },
                 onWillClose: { [weak self] in
+                    self?.fileTrace.target = nil
                     self?.windowOpen = false
                     self?.query = ""
                     self?.updateWatching()

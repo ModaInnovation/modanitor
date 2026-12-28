@@ -280,10 +280,15 @@ enum Sampler {
 
     /// 当前仍是同一个进程才返回 true。退出进程前必须复查。
     static func isAlive(_ pid: pid_t, started: UInt64) -> Bool {
+        isAlive(pid, started: started, uid: nil)
+    }
+
+    static func isAlive(_ pid: pid_t, started: UInt64, uid: uid_t?) -> Bool {
         var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
         guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return false }
+        if let uid, info.kp_eproc.e_ucred.cr_uid != uid || info.kp_proc.p_stat == SZOMB { return false }
         return startTime(info) == started
     }
 
