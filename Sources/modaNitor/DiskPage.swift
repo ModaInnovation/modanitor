@@ -19,8 +19,10 @@ extension Format {
 struct DiskPage: View {
     @ObservedObject var monitor: Monitor
     @ObservedObject var clock: HistoryClock
-    @ObservedObject var trace: FileTrace
+    let trace: FileTrace
+    @ObservedObject var notifications: Notifications
     @Binding var query: String
+    @Binding var focus: WriteTarget?
     @ViewState private var range = HistoryRange.live
     @ViewState private var history: DiskReport?
     @ViewState private var column = DiskColumn.writeRate
@@ -32,6 +34,11 @@ struct DiskPage: View {
     private var live: Bool { range == .live }
 
     var body: some View {
+        ModaSettingsCard {
+            WriteAlertControls(notifications: notifications, expanded: false)
+        }
+        .task { await notifications.refreshAuthorizationStatus() }
+        NotificationHint(notifications: notifications)
         HStack {
             ModaSegmentedPicker(tr("时间范围", "Range"), selection: $range, options: HistoryRange.allCases) { $0.title }
                 .controlSize(.small)
@@ -46,14 +53,25 @@ struct DiskPage: View {
             expanded = nil
             selected = nil
         }
-        .sheet(item: $trace.target) { target in
-            TraceSheet(target: target, trace: trace, monitor: monitor)
-        }
         .task(id: range.reloadToken(savedMinute: clock.savedMinute)) {
             guard !live else { return }
             let end = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 60) * 60)
             let next = await monitor.diskReport(since: end - range.seconds, until: end, step: range.step)
             if !Task.isCancelled { history = next }
+        }
+        if let focus {
+            let running = monitor.snapshot?.apps.first { focus.matches($0.id) }
+            HStack {
+                Text(verbatim: focus.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                if monitor.snapshot != nil, running == nil {
+                    Text(tr("已退出或不可用", "Exited or unavailable")).foregroundStyle(ModaTheme.quiet)
+                }
+                Spacer(minLength: 0)
+                ignoreButton(focus)
+                Button(tr("全部应用", "All apps")) { self.focus = nil; selected = nil }
+                    .buttonStyle(ActionStyle(size: .small))
+            }
+            .font(ModaTypography.caption)
         }
         if live {
             let disk = monitor.disk
@@ -72,12 +90,17 @@ struct DiskPage: View {
     @ViewBuilder private func content(_ report: DiskReport, measured: Set<ProcessIdentity>?) -> some View {
         if report.total.seconds > 0 {
             let names = Dictionary(uniqueKeysWithValues: (monitor.snapshot?.apps ?? []).map { ($0.id, $0.name) })
-            let apps = DiskApp.ranked(report, measured: measured, names: names, query: query, column: column, ascending: ascending)
-            let app = apps.first { $0.id == expanded }
+            let apps = DiskApp.ranked(report, measured: measured, names: names, query: query, column: column,
+                                      ascending: ascending, focus: focus)
+            let app = apps.first { focus != nil || $0.id == expanded }
             let process = app?.processes.first { $0.id == selected }?.id
-            DiskChart(report: report, range: range, app: app, process: process)
+            if focus == nil || app != nil {
+                DiskChart(report: report, range: range, app: app, process: process)
+            }
             ModaSettingsCard {
-                if apps.isEmpty, !query.isEmpty {
+                if apps.isEmpty, focus != nil {
+                    missingTarget
+                } else if apps.isEmpty, !query.isEmpty {
                     NoMatches(query: $query)
                 } else if apps.isEmpty {
                     Text(tr("观测期间没有读写活动。", "No disk activity recorded.")).padding(.vertical, 12)
@@ -101,6 +124,8 @@ struct DiskPage: View {
                     }
                 }
             }
+        } else if focus != nil, monitor.snapshot != nil {
+            ModaSettingsCard { missingTarget }
         } else {
             ModaSettingsCard {
                 ModaEmptyState(symbol: Page.disk.symbol, title: tr("暂无磁盘活动数据", "No disk activity data yet"),
@@ -109,6 +134,11 @@ struct DiskPage: View {
                     .frame(maxWidth: .infinity)
             }
         }
+    }
+
+    private var missingTarget: some View {
+        Text(tr("此范围内没有该应用的读写记录，可切换时间范围查看历史。", "No activity for this app in this range. Select another range to check its history."))
+            .font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet).padding(.vertical, 12)
     }
 
     private func header(_ key: DiskColumn) -> some View {
@@ -137,10 +167,14 @@ struct DiskPage: View {
     }
 
     @ViewBuilder private func row(_ app: DiskApp) -> some View {
-        let open = expanded == app.id
+        let open = focus != nil || expanded == app.id
         HStack(spacing: 5) {
             appButton(app, open: open)
             traceButton(app, process: nil)
+        }
+        if open, focus == nil {
+            ignoreButton(WriteTarget(id: WriteTarget.key(app.id), name: app.name))
+                .padding(.leading, 16).padding(.bottom, 4)
         }
         ForEach(open ? app.processes : app.matches) { row in
             HStack(spacing: 5) {
@@ -148,6 +182,14 @@ struct DiskPage: View {
                 traceButton(app, process: row.id)
             }
         }
+    }
+
+    private func ignoreButton(_ target: WriteTarget) -> some View {
+        let ignored = notifications.ignoredWrites[target.id] != nil
+        return Button(ignored ? tr("恢复写入预警", "Restore write alerts") : tr("忽略写入预警", "Mute write alerts")) {
+            notifications.setIgnored(target, !ignored)
+        }
+        .buttonStyle(ActionStyle(size: .small))
     }
 
     private func traceButton(_ app: DiskApp, process: DiskProcess?) -> some View {
@@ -166,6 +208,7 @@ struct DiskPage: View {
 
     private func appButton(_ app: DiskApp, open: Bool) -> some View {
         Button {
+            focus = nil
             expanded = open ? nil : app.id
             selected = nil
         } label: {
@@ -185,7 +228,7 @@ struct DiskPage: View {
     private func processButton(_ row: DiskRow, app: DiskApp) -> some View {
         let process = row.id
         return Button {
-            expanded = app.id
+            if focus == nil { expanded = app.id }
             selected = selected == process ? nil : process
         } label: {
             HStack(spacing: 5) {

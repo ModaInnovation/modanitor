@@ -483,6 +483,7 @@ final class CoreTests: XCTestCase {
         let table = [
             ProcessTableEntry(pid: 1, ppid: 0, uid: 0, started: 100, name: "launchd"),
             ProcessTableEntry(pid: 2, ppid: 0, uid: 0, started: 200, name: "reused"),
+            ProcessTableEntry(pid: 3, ppid: 1, uid: 501, started: 300, name: "missing"),
         ]
         var psCalls = 0
         let cache = PSCache(
@@ -514,6 +515,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(sample.processes[1]?.source, .ps)
         XCTAssertEqual(sample.processes[1]?.cachedCores, 0.25)
         XCTAssertNil(sample.processes[2])
+        XCTAssertEqual(sample.unreadable, [ProcessIdentity(pid: 3, started: 300)])
         XCTAssertEqual(sample.estimatedUptimeNanos, 99)
 
         XCTAssertFalse(Monitor.shouldRefreshEstimated(isWatched: false, isSlowdownActive: false, lastRefresh: nil, now: start))
@@ -699,6 +701,28 @@ final class CoreTests: XCTestCase {
 
         XCTAssertTrue(defaults.bool(forKey: Notifications.Kind.slow.rawValue))
         XCTAssertTrue(notifications.binding(for: .slow).wrappedValue)
+        XCTAssertFalse(notifications.denied)
+    }
+
+    @MainActor func testNotificationOldStatusCannotOverrideNewQueryOrGrant() async {
+        let suite = "modaNitorTests.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let client = MockNotificationClient()
+        let notifications = Notifications(defaults: defaults, client: client)
+        for enable in [false, true] {
+            var pending: CheckedContinuation<UNAuthorizationStatus, Never>?
+            client.authorizationStatusHandler = { await withCheckedContinuation { pending = $0 } }
+            let old = Task { await notifications.refreshAuthorizationStatus() }
+            await waitUntil { pending != nil }
+            client.authorizationStatusHandler = nil
+            client.status = .authorized
+            if enable { await notifications.setEnabled(.writes, true) }
+            else { await notifications.refreshAuthorizationStatus() }
+            pending?.resume(returning: .denied)
+            await old.value
+            XCTAssertFalse(notifications.denied)
+        }
     }
 
     func testPathCacheKeyedByIdentityAndPrunes() {
@@ -714,8 +738,14 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(cache.path(for: 11, started: 1, name: "gone") { _ in calls += 1; return nil })
         XCTAssertNil(cache.path(for: 11, started: 1, name: "gone") { _ in calls += 1; return "/c" })
         XCTAssertEqual(calls, 4)
-        cache.prune(keeping: [PathCacheKey(pid: 10, started: 2, name: "newexec")])
+        cache.prune(keeping: [
+            PathCacheKey(pid: 10, started: 2, name: "newexec"),
+            PathCacheKey(pid: 11, started: 1, name: "gone")
+        ])
         XCTAssertEqual(cache.count, 1)
+        XCTAssertEqual(cache.path(for: 11, started: 1, name: "gone") { _ in calls += 1; return "/c" }, "/c")
+        XCTAssertEqual(cache.path(for: 10, started: 2, name: "newexec") { _ in calls += 1; return nil }, "/newexec")
+        XCTAssertEqual(calls, 5)
     }
 
     func testBundleNameCacheInvalidatesOnLocaleChange() {
@@ -1069,7 +1099,7 @@ final class CoreTests: XCTestCase {
 }
 
 @MainActor
-private final class MockNotificationClient: NotificationCenterClient {
+final class MockNotificationClient: NotificationCenterClient {
     var delegate: UNUserNotificationCenterDelegate?
     var status: UNAuthorizationStatus = .notDetermined
     var authorizationStatusHandler: (() async -> UNAuthorizationStatus)?

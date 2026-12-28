@@ -76,21 +76,31 @@ struct DiskBucket: Sendable {
 
 struct DiskInterval: Sendable {
     var bucket: DiskBucket
+    let unreadable: Set<ProcessIdentity>
+    var baselines: Set<String> = []
     var measured: Set<ProcessIdentity> = []
+    var writeResets: Set<ProcessIdentity> = []
 
     init(_ raw: RawSample, since previous: RawSample?, owners: [pid_t: String], at date: Date, previousDate: Date? = nil) {
         bucket = DiskBucket(date: date)
+        unreadable = raw.unreadable
         guard let previous, raw.uptimeNanos > previous.uptimeNanos else { return }
         let elapsed = Double(raw.uptimeNanos - previous.uptimeNanos) / 1e9
         guard elapsed <= 30 else { return }
         // 单调时钟在睡眠期间暂停。即使没收到唤醒通知，也不把整段增量除以几秒。
         if let previousDate, abs(date.timeIntervalSince(previousDate) - elapsed) > 2 { return }
         for process in raw.processes.values {
-            guard process.started != 0, let current = process.disk, let old = previous.processes[process.pid],
-                  old.started == process.started, let before = old.disk,
-                  let app = owners[process.pid] else { continue }
+            guard process.started != 0, let current = process.disk, let app = owners[process.pid] else { continue }
+            guard let old = previous.processes[process.pid], old.started == process.started, let before = old.disk else {
+                baselines.insert(app)
+                continue
+            }
             let id = ProcessIdentity(pid: process.pid, started: process.started)
             measured.insert(id)
+            if current.written < before.written {
+                writeResets.insert(id)
+                baselines.insert(app)
+            }
             let delta = current.delta(from: before)
             guard delta != DiskBytes() else { continue }
             bucket.bytes[DiskProcess(app: app, name: Usage.processName(process.path), identity: id)] = delta
@@ -181,7 +191,7 @@ struct DiskApp: Identifiable {
     let matches: [DiskRow]
 
     static func ranked(_ report: DiskReport, measured: Set<ProcessIdentity>?, names: [String: String],
-                       query: String, column: DiskColumn, ascending: Bool) -> [Self] {
+                       query: String, column: DiskColumn, ascending: Bool, focus: WriteTarget? = nil) -> [Self] {
         func first(_ a: DiskAmounts, _ b: DiskAmounts) -> Bool? {
             let left = column.value(a), right = column.value(b)
             if left == right { return nil }
@@ -190,6 +200,7 @@ struct DiskApp: Identifiable {
         }
         let groups = Dictionary(grouping: report.total.bytes, by: \.key.app)
         return groups.compactMap { id, processes -> Self? in
+            if let focus, !focus.matches(id) { return nil }
             let name = names[id] ?? Usage.baseName(id)
             guard let matches = Usage.search(query, name: name, id: id, processes: processes, processName: \.key.label) else { return nil }
             var app = DiskAmounts()

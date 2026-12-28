@@ -93,6 +93,7 @@ final class Monitor: ObservableObject {
     /// 每个采样周期取一次，供退出按钮共用。
     private(set) var runningApplications: [NSRunningApplication] = []
     var onUpdate: (() -> Void)?
+    var onDiskInterval: ((DiskInterval, Snapshot) -> Void)?
     var onSaveFailure: ((Error) -> Void)?
 
     let performanceCores: Int = Int(Sampler.sysctlValue("hw.perflevel0.physicalcpu") as Int32? ?? 0)
@@ -293,6 +294,7 @@ final class Monitor: ObservableObject {
         guard before != nil else {
             previous = raw
             previousDate = now
+            onDiskInterval?(interval, next)
             return false
         }
         runningApplications = NSWorkspace.shared.runningApplications
@@ -309,6 +311,7 @@ final class Monitor: ObservableObject {
         if disk.today.date != day, restored == nil { restored = DiskBucket(date: day) }
         let finishedDisk = disk.record(interval, restored: restored)
         snapshot = next
+        onDiskInterval?(interval, next)
         feedLog(next, at: now)
         record(next, at: now, disk: finishedDisk)
         guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
