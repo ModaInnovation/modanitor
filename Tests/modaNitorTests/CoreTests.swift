@@ -738,8 +738,14 @@ final class CoreTests: XCTestCase {
         XCTAssertNil(cache.path(for: 11, started: 1, name: "gone") { _ in calls += 1; return nil })
         XCTAssertNil(cache.path(for: 11, started: 1, name: "gone") { _ in calls += 1; return "/c" })
         XCTAssertEqual(calls, 4)
-        cache.prune(keeping: [PathCacheKey(pid: 10, started: 2, name: "newexec")])
+        cache.prune(keeping: [
+            PathCacheKey(pid: 10, started: 2, name: "newexec"),
+            PathCacheKey(pid: 11, started: 1, name: "gone")
+        ])
         XCTAssertEqual(cache.count, 1)
+        XCTAssertEqual(cache.path(for: 11, started: 1, name: "gone") { _ in calls += 1; return "/c" }, "/c")
+        XCTAssertEqual(cache.path(for: 10, started: 2, name: "newexec") { _ in calls += 1; return nil }, "/newexec")
+        XCTAssertEqual(calls, 5)
     }
 
     func testBundleNameCacheInvalidatesOnLocaleChange() {

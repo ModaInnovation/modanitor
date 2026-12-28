@@ -142,7 +142,8 @@ enum Sampler {
 
         func prune(keeping alive: Set<PathCacheKey>) {
             storage.withLock { cache in
-                cache = cache.filter { alive.contains($0.key) }
+                // 同一拍内共享解析失败的结果，下一拍重试。
+                cache = cache.filter { $0.value != nil && alive.contains($0.key) }
             }
         }
 
