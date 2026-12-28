@@ -76,6 +76,7 @@ struct DiskBucket: Sendable {
 
 struct DiskInterval: Sendable {
     var bucket: DiskBucket
+    var drives: [SSDPoint] = []
     let unreadable: Set<ProcessIdentity>
     var baselines: Set<String> = []
     var measured: Set<ProcessIdentity> = []
@@ -89,6 +90,11 @@ struct DiskInterval: Sendable {
         guard elapsed <= 30 else { return }
         // 单调时钟在睡眠期间暂停。即使没收到唤醒通知，也不把整段增量除以几秒。
         if let previousDate, abs(date.timeIntervalSince(previousDate) - elapsed) > 2 { return }
+        for device in raw.ssds ?? [] {
+            guard let old = previous.ssds?.first(where: { $0.id == device.id && $0.connection == device.connection }),
+                  let before = old.written, let after = device.written, after >= before else { continue }
+            drives.append(SSDPoint(device: device.id, date: date - elapsed, seconds: elapsed, written: Double(after - before)))
+        }
         for process in raw.processes.values {
             guard process.started != 0, let current = process.disk, let app = owners[process.pid] else { continue }
             guard let old = previous.processes[process.pid], old.started == process.started, let before = old.disk else {
