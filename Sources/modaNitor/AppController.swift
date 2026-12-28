@@ -58,11 +58,16 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
 
     let monitor: Monitor
     let fileTrace = FileTrace()
-    let notifications = Notifications()
+    let notifications: Notifications
     let loginItem = LoginItemController()
+    @Published var writeFocus: WriteTarget?
+    private(set) var diskOpenID = UUID()
     @Published var page: Page = .usage {
         didSet {
-            if page != .disk { fileTrace.target = nil }
+            if page != .disk {
+                fileTrace.target = nil
+                writeFocus = nil
+            }
             window?.title = page.title
         }
     }
@@ -85,11 +90,20 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     private var terminating = false
     private var lastMenuBarPresentation: MenuBarReadout.Presentation?
 
-    init(monitor: Monitor, defaults: UserDefaults = .standard) {
+    init(monitor: Monitor, defaults: UserDefaults = .standard, notifications: Notifications? = nil) {
         self.monitor = monitor
         self.defaults = defaults
+        self.notifications = notifications ?? Notifications(defaults: defaults)
         self.showMenuBarReadout = defaults.bool(forKey: MenuBarReadout.defaultsKey)
         super.init()
+        monitor.onDiskInterval = { [weak self] interval, snapshot in
+            self?.notifications.updateWrites(interval, in: snapshot)
+        }
+        self.notifications.onSelectWrites = { [weak self] target in
+            self?.diskOpenID = UUID()
+            self?.query = ""
+            self?.writeFocus = target
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -231,6 +245,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
                 onSelectTabIndex: { [weak self] in self?.page = Page.allCases[$0] },
                 onWillClose: { [weak self] in
                     self?.fileTrace.target = nil
+                    self?.writeFocus = nil
                     self?.windowOpen = false
                     self?.query = ""
                     self?.updateWatching()

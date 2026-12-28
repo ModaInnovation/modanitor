@@ -55,14 +55,27 @@ final class SystemNotificationClient: NotificationCenterClient {
 /// 系统通知。默认全部关闭，用户打开开关时才申请权限。
 @MainActor
 final class Notifications: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
-    enum Kind: String { case slow = "notifySlow", sleep = "notifySleep" }
+    enum Kind: String, CaseIterable { case slow = "notifySlow", sleep = "notifySleep", writes = "notifyWrites" }
 
     static let slowInterval: TimeInterval = 600
     nonisolated static let presentationOptions: UNNotificationPresentationOptions = [.banner, .sound]
     static let testIdentifier = "test"
 
-    @Published private(set) var denied = false
+    @Published private(set) var denied = false {
+        didSet { if denied != oldValue { writeDetector.restartObservation() } }
+    }
     @Published private var enabled: Set<String>
+    @Published var writeRule: WriteRule {
+        didSet {
+            guard writeRule != oldValue else { return }
+            writeDetector.restartObservation()
+            defaults.set(writeRule.megabytes, forKey: "writeMegabytesPerSecond")
+            defaults.set(writeRule.minutes, forKey: "writeMinutes")
+        }
+    }
+    @Published private(set) var ignoredWrites: [String: String]
+    private var writeDetector = WriteDetector()
+    var onSelectWrites: ((WriteTarget) -> Void)?
     var onOpenPage: ((Page) -> Void)?
 
     private let defaults: UserDefaults
@@ -87,7 +100,10 @@ final class Notifications: NSObject, ObservableObject, UNUserNotificationCenterD
         self.diagnostics = diagnostics
         self.notificationCenter = notificationCenter
         self.activateApp = activateApp
-        enabled = Set([Kind.slow, .sleep].map(\.rawValue).filter { defaults.bool(forKey: $0) })
+        enabled = Set(Kind.allCases.map(\.rawValue).filter { defaults.bool(forKey: $0) })
+        writeRule = WriteRule(megabytes: defaults.double(forKey: "writeMegabytesPerSecond"),
+                              minutes: defaults.integer(forKey: "writeMinutes"))
+        ignoredWrites = defaults.dictionary(forKey: "ignoredWrites") as? [String: String] ?? [:]
         super.init()
     }
 
@@ -161,8 +177,22 @@ final class Notifications: NSObject, ObservableObject, UNUserNotificationCenterD
     }
 
     private func store(_ kind: Kind, _ on: Bool) {
+        if kind == .writes, on != enabled.contains(kind.rawValue) { writeDetector.restartObservation() }
         if on { enabled.insert(kind.rawValue) } else { enabled.remove(kind.rawValue) }
         defaults.set(on, forKey: kind.rawValue)
+    }
+
+    func setIgnored(_ target: WriteTarget, _ ignored: Bool) {
+        writeDetector.setIgnored(target, ignored)
+        ignoredWrites[target.id] = ignored ? target.name : nil
+        defaults.set(ignoredWrites, forKey: "ignoredWrites")
+    }
+
+    func updateWrites(_ interval: DiskInterval, in snapshot: Snapshot) {
+        guard enabled.contains(Kind.writes.rawValue), !denied else { return }
+        for alert in writeDetector.observe(interval, in: snapshot, rule: writeRule, ignored: ignoredWrites) {
+            deliver(id: "writes:\(alert.id):\(alert.target.id)", title: alert.target.name, body: alert.body, writeAlert: alert)
+        }
     }
 
     func update(with report: Report, now: Date = Date()) {
@@ -173,18 +203,24 @@ final class Notifications: NSObject, ObservableObject, UNUserNotificationCenterD
     }
 
     @discardableResult
-    func deliver(id: String, title: String, body: String) -> Task<Bool, Never> {
+    func deliver(id: String, title: String, body: String, writeAlert: WriteAlert? = nil) -> Task<Bool, Never> {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         content.sound = .default
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         return Task { @MainActor in
+            if let writeAlert, denied || !enabled.contains(Kind.writes.rawValue) || ignoredWrites[writeAlert.target.id] != nil {
+                writeDetector.deliveryFailed(writeAlert)
+                return false
+            }
             do {
                 try await client.add(request)
                 return true
             } catch {
-                diagnostics.recordError(error, category: "notifications", event: "delivery_failed", fields: ["id": id])
+                if let writeAlert { writeDetector.deliveryFailed(writeAlert) }
+                diagnostics.recordError(error, category: "notifications", event: "delivery_failed",
+                                        fields: ["id": writeAlert == nil ? id : "writes"])
                 await refreshAuthorizationStatus()
                 return false
             }
@@ -206,20 +242,24 @@ final class Notifications: NSObject, ObservableObject, UNUserNotificationCenterD
         return await deliver(
             id: Self.testIdentifier,
             title: tr("modaNitor 测试通知", "modaNitor Test Notification"),
-            body: tr("系统通知已就绪，变慢或长时间阻止休眠时会提醒你。", "Notifications are working. You’ll be alerted on slowdowns or long sleep blockers.")
+            body: tr("系统通知已就绪，将按你的提醒设置发送通知。", "Notifications are working. You’ll receive the alerts you’ve enabled.")
         ).value
     }
 
     static func route(for identifier: String) -> Page? {
         if identifier == "slow" { return .slowdowns }
         if identifier.hasPrefix("sleep:") { return .sleep }
+        if identifier.hasPrefix("writes:"), identifier.split(separator: ":").count == 3 { return .disk }
         if identifier == testIdentifier { return .general }
         return nil
     }
 
-    func handleNotificationResponse(identifier: String) {
+    func handleNotificationResponse(identifier: String, title: String = "") {
         activateApp()
         if let page = Self.route(for: identifier) {
+            if page == .disk, let key = identifier.split(separator: ":").last {
+                onSelectWrites?(WriteTarget(id: String(key), name: title))
+            }
             onOpenPage?(page)
         }
     }
@@ -238,8 +278,9 @@ final class Notifications: NSObject, ObservableObject, UNUserNotificationCenterD
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let identifier = response.notification.request.identifier
+        let title = response.notification.request.content.title
         Task { @MainActor in
-            self.handleNotificationResponse(identifier: identifier)
+            self.handleNotificationResponse(identifier: identifier, title: title)
             completionHandler()
         }
     }

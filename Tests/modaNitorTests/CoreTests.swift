@@ -1069,7 +1069,7 @@ final class CoreTests: XCTestCase {
 }
 
 @MainActor
-private final class MockNotificationClient: NotificationCenterClient {
+final class MockNotificationClient: NotificationCenterClient {
     var delegate: UNUserNotificationCenterDelegate?
     var status: UNAuthorizationStatus = .notDetermined
     var authorizationStatusHandler: (() async -> UNAuthorizationStatus)?

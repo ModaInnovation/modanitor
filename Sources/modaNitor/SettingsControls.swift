@@ -124,3 +124,76 @@ struct NotificationHint: View {
         }
     }
 }
+
+struct WriteAlertControls: View {
+    @ObservedObject var notifications: Notifications
+    @ViewState var expanded: Bool
+
+    private var rule: WriteRule { notifications.writeRule }
+    private var title: String { tr("持续写入预警", "Sustained write alerts") }
+    private var rate: Binding<Double> {
+        Binding(get: { rule.megabytes }, set: { value in
+            let limits = WriteRule.rates
+            notifications.writeRule = WriteRule(megabytes: min(limits.upperBound, max(limits.lowerBound, value)),
+                                                minutes: rule.minutes)
+        })
+    }
+    private var duration: Binding<Int> {
+        Binding(get: { rule.minutes }, set: { value in
+            let limits = WriteRule.durations
+            notifications.writeRule = WriteRule(megabytes: rule.megabytes,
+                                                minutes: min(limits.upperBound, max(limits.lowerBound, value)))
+        })
+    }
+
+    var body: some View {
+        let speed = rule.megabytes.formatted(.number.grouping(.never))
+        let summary = tr("≥ \(speed) MB/s · \(rule.minutes) 分钟", "≥ \(speed) MB/s · \(rule.minutes) min")
+        HStack(spacing: 8) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    DisclosureChevron(expanded: expanded)
+                    Text(title).font(ModaTypography.rowTitle)
+                    Spacer(minLength: 0)
+                    Text(summary).font(ModaTypography.caption.monospacedDigit()).foregroundStyle(ModaTheme.quiet)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(tr("调整阈值、时长和忽略列表", "Edit rate, duration and muted apps"))
+            Toggle(title, isOn: notifications.binding(for: .writes)).labelsHidden().toggleStyle(.modaSwitch)
+        }
+        .frame(minHeight: ModaSettingsLayout.rowMinHeight)
+        if expanded {
+            ModaSettingsDivider()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text(tr("平均写入", "Average"))
+                    TextField(tr("每秒写入量", "Write rate"), value: rate, format: .number.grouping(.never))
+                        .frame(width: 55)
+                    Text("MB/s")
+                    Stepper(tr("调整速率", "Adjust rate"), value: rate, in: WriteRule.rates, step: 0.1).labelsHidden()
+                    Spacer(minLength: 0)
+                    Text(tr("持续", "For"))
+                    TextField(tr("持续时长", "Duration"), value: duration, format: .number).frame(width: 36)
+                    Text(tr("分钟", "min"))
+                    Stepper(tr("调整时长", "Adjust duration"), value: duration, in: WriteRule.durations).labelsHidden()
+                }
+                .monospacedDigit().controlSize(.small)
+                Text(tr("按应用合计进程逻辑写入，和 SSD 物理写入量有别。短时峰值会过滤。展开磁盘活动中的应用可忽略预警。",
+                        "Counts logical writes across an app’s processes. Physical SSD writes may differ. Brief spikes are filtered. Expand an app in Disk activity to mute it."))
+                    .foregroundStyle(ModaTheme.quiet).fixedSize(horizontal: false, vertical: true)
+            }
+            .font(ModaTypography.caption).padding(.vertical, 9)
+            ForEach(notifications.ignoredWrites.sorted(by: { ($0.value, $0.key) < ($1.value, $1.key) }), id: \.key) { id, name in
+                ModaSettingsDivider()
+                ModaSettingRow(tr("已忽略 \(name)", "Muted: \(name)")) {
+                    Button(tr("恢复提醒", "Restore alerts")) {
+                        notifications.setIgnored(WriteTarget(id: id, name: name), false)
+                    }
+                    .buttonStyle(ActionStyle(size: .small))
+                }
+            }
+        }
+    }
+}

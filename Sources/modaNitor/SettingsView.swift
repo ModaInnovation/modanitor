@@ -52,7 +52,14 @@ enum Page: String, CaseIterable, Hashable {
 struct SettingsView: View {
     @ObservedObject var controller: AppController
     @ObservedObject var monitor: Monitor
+    @ObservedObject private var trace: FileTrace
     @ObservedObject private var updates = UpdateCenter.shared
+
+    init(controller: AppController, monitor: Monitor) {
+        self.controller = controller
+        self.monitor = monitor
+        trace = controller.fileTrace
+    }
 
     var body: some View {
         ModaSettingsContainer(
@@ -69,7 +76,9 @@ struct SettingsView: View {
             switch controller.page {
             case .usage: UsagePage(controller: controller, monitor: monitor)
             case .history: HistoryPage(controller: controller, monitor: monitor, historyClock: monitor.historyClock)
-            case .disk: DiskPage(monitor: monitor, clock: monitor.historyClock, trace: controller.fileTrace, query: $controller.query)
+            case .disk:
+                DiskPage(monitor: monitor, clock: monitor.historyClock, trace: trace,
+                         notifications: controller.notifications, query: $controller.query, focus: $controller.writeFocus)
             case .sleep: SleepPage(controller: controller, monitor: monitor)
             case .power: PowerPage(monitor: monitor)
             case .slowdowns: SlowdownPage(monitor: monitor)
@@ -82,6 +91,11 @@ struct SettingsView: View {
                     releasesURL: URL(string: "https://github.com/ModaInnovation/modanitor/releases")!
                 )
             }
+        }
+        // 再次点通知时也回到实时范围顶部。独立呈现追踪窗口，保留已授权的会话。
+        .id(controller.diskOpenID)
+        .sheet(item: $trace.target) { target in
+            TraceSheet(target: target, trace: trace, monitor: monitor)
         }
     }
 }
@@ -114,6 +128,8 @@ struct GeneralPage: View {
                 Toggle("", isOn: controller.notifications.binding(for: .slow)).labelsHidden()
                     .accessibilityLabel(tr("变慢通知", "Slowdown alerts"))
             }
+            ModaSettingsDivider()
+            WriteAlertControls(notifications: controller.notifications, expanded: true)
             ModaSettingsDivider()
             ModaSettingRow(tr("测试通知", "Test notification"),
                            detail: tr("发送一条测试通知，确认系统通知正常。", "Send a test notification to confirm alerts are delivered.")) {

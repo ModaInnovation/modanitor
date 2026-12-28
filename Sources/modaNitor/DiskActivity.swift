@@ -77,6 +77,7 @@ struct DiskBucket: Sendable {
 struct DiskInterval: Sendable {
     var bucket: DiskBucket
     var measured: Set<ProcessIdentity> = []
+    var writeResets: Set<ProcessIdentity> = []
 
     init(_ raw: RawSample, since previous: RawSample?, owners: [pid_t: String], at date: Date, previousDate: Date? = nil) {
         bucket = DiskBucket(date: date)
@@ -91,6 +92,7 @@ struct DiskInterval: Sendable {
                   let app = owners[process.pid] else { continue }
             let id = ProcessIdentity(pid: process.pid, started: process.started)
             measured.insert(id)
+            if current.written < before.written { writeResets.insert(id) }
             let delta = current.delta(from: before)
             guard delta != DiskBytes() else { continue }
             bucket.bytes[DiskProcess(app: app, name: Usage.processName(process.path), identity: id)] = delta
@@ -181,7 +183,7 @@ struct DiskApp: Identifiable {
     let matches: [DiskRow]
 
     static func ranked(_ report: DiskReport, measured: Set<ProcessIdentity>?, names: [String: String],
-                       query: String, column: DiskColumn, ascending: Bool) -> [Self] {
+                       query: String, column: DiskColumn, ascending: Bool, focus: WriteTarget? = nil) -> [Self] {
         func first(_ a: DiskAmounts, _ b: DiskAmounts) -> Bool? {
             let left = column.value(a), right = column.value(b)
             if left == right { return nil }
@@ -190,6 +192,7 @@ struct DiskApp: Identifiable {
         }
         let groups = Dictionary(grouping: report.total.bytes, by: \.key.app)
         return groups.compactMap { id, processes -> Self? in
+            if let focus, !focus.matches(id) { return nil }
             let name = names[id] ?? Usage.baseName(id)
             guard let matches = Usage.search(query, name: name, id: id, processes: processes, processName: \.key.label) else { return nil }
             var app = DiskAmounts()
