@@ -9,9 +9,11 @@ let package = Package(
         .package(url: "https://github.com/ModaInnovation/ModaKit.git", exact: "0.6.2"),
     ],
     targets: [
+        .target(name: "CNVMe"),
         .executableTarget(
             name: "modaNitor",
             dependencies: [
+                "CNVMe",
                 .product(name: "ModaDesign", package: "ModaKit"),
                 .product(name: "ModaAppCore", package: "ModaKit"),
                 .product(name: "ModaDiagnostics", package: "ModaKit"),

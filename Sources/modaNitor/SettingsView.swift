@@ -24,8 +24,8 @@ enum Page: String, CaseIterable, Hashable {
         switch self {
         case .usage: tr("零散的进程归到真正打开它的应用。点名称查看说明。", "Processes are grouped under the app that opened them. Click a name for details.")
         case .history: tr("查看每个应用和进程过去的占用，已经退出的也在。", "See past usage for every app and process, including ones that have quit.")
-        case .disk: tr("按进程统计磁盘读取和逻辑写入。重复覆盖也会累计，与硬盘实际写入量有别。",
-                       "Process disk reads and logical writes. Overwrites count even when the drive writes less.")
+        case .disk: tr("应用逻辑写入包含重复覆盖。可切换到 SSD，对照整盘写入趋势。",
+                       "Logical app writes include overwrites. Compare drive activity under SSD health.")
         case .sleep: tr("查看是谁不让 Mac 自动休眠。", "See what is stopping your Mac from sleeping on its own.")
         case .power: tr("查看充电器和电池现在和过去的情况。", "Check the charger and battery, now and over time.")
         case .slowdowns: tr("卡完再打开，也能查到当时谁占得最多。只存在这台 Mac 上。", "See what was using the most during a slowdown, even after it’s over. Stored on this Mac only.")

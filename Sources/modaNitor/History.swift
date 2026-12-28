@@ -182,6 +182,7 @@ struct HistoryBatch: Sendable {
     var powerMinute: Int?
     var power: PowerState?
     var disk: [DiskBucket] = []
+    var drives: [SSDPoint] = []
     var failures = 0
 }
 
@@ -243,6 +244,17 @@ actor HistoryStore {
                     }
                     try writer.exec("RELEASE disk")
                 }
+                if !batch.drives.isEmpty {
+                    try writer.exec("SAVEPOINT drives")
+                    do {
+                        for point in batch.drives { try writeSSD(point) }
+                    } catch {
+                        try writer.exec("ROLLBACK TO drives")
+                        pending.append(HistoryBatch(minute: batch.minute, drives: batch.drives, failures: batch.failures))
+                        diskError = error
+                    }
+                    try writer.exec("RELEASE drives")
+                }
                 try pruneIfNeeded(batch.minute)
             }
             try writer.exec("COMMIT")
@@ -276,6 +288,7 @@ actor HistoryStore {
                 DELETE FROM disk_sample;
                 DELETE FROM disk_source;
                 DELETE FROM disk_time;
+                DELETE FROM ssd_sample;
                 COMMIT;
                 """)
         } catch {
@@ -310,6 +323,11 @@ actor HistoryStore {
     nonisolated func disk(since: Date, until: Date, step: Int) async throws -> DiskReport {
         try await prepareForReading()
         return try await reader.disk(since: since, until: until, step: step)
+    }
+
+    nonisolated func ssd(_ device: String, since: Date, until: Date, step: Int) async throws -> [SSDPoint] {
+        try await prepareForReading()
+        return try await reader.ssd(device, since: since, until: until, step: step)
     }
 
     static func segmented<Point: TimelinePoint>(_ points: [Point], step: Int) -> [Point] {
@@ -363,6 +381,15 @@ actor HistoryStore {
         }
     }
 
+    private func writeSSD(_ point: SSDPoint) throws {
+        let millis = Int64((point.seconds * 1000).rounded())
+        guard millis > 0 else { return }
+        try writer.run("""
+            INSERT INTO ssd_sample VALUES (?,?,?,?) ON CONFLICT(minute, device) DO UPDATE SET
+            writes = writes + excluded.writes, millis = millis + excluded.millis
+            """, [.int(HistorySQL.minute(point.date)), .text(point.device), .real(point.written), .int(millis)])
+    }
+
     private func pruneIfNeeded(_ minute: Int) throws {
         guard minute - lastPrune >= 60 else { return }
         try writer.run("DELETE FROM sample WHERE series IN (SELECT id FROM series) AND minute < ?", [.int(Int64(minute - Self.keepMinutes))])
@@ -371,6 +398,7 @@ actor HistoryStore {
         let cutoff = Int64(minute - 30 * 1440)
         try writer.run("DELETE FROM disk_sample WHERE minute < ?", [.int(cutoff)])
         try writer.run("DELETE FROM disk_time WHERE minute < ?", [.int(cutoff)])
+        try writer.run("DELETE FROM ssd_sample WHERE minute < ?", [.int(cutoff)])
         try writer.run("DELETE FROM disk_source WHERE last_hour < ?", [.int(cutoff / 60)])
         ids = [:]
         lastPrune = minute
@@ -422,6 +450,8 @@ actor HistoryStore {
                     pid INTEGER NOT NULL, started INTEGER NOT NULL, last_hour INTEGER NOT NULL, UNIQUE(pid, started, app, process));
                 CREATE TABLE IF NOT EXISTS disk_sample (minute INTEGER NOT NULL, source INTEGER NOT NULL,
                     reads INTEGER NOT NULL, writes INTEGER NOT NULL, PRIMARY KEY(minute, source)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS ssd_sample (minute INTEGER NOT NULL, device TEXT NOT NULL,
+                    writes INTEGER NOT NULL, millis INTEGER NOT NULL, PRIMARY KEY(minute, device)) WITHOUT ROWID;
                 """)
         } catch {
             writer.close()
@@ -495,6 +525,19 @@ private actor HistoryReader {
                          peakMemory: HistorySQL.bytes($0, 2), cores: HistorySQL.cores($0, 3), peakCores: HistorySQL.cores($0, 4))
         }
         return HistoryStore.segmented(points, step: step)
+    }
+
+    func ssd(_ device: String, since: Date, until: Date, step: Int) throws -> [SSDPoint] {
+        try open()
+        let start = HistorySQL.minute(since)
+        return try handle.query("""
+            SELECT (minute - ?1) / ?3 AS bucket, TOTAL(writes), SUM(millis) FROM ssd_sample
+            WHERE minute >= ?1 AND minute < ?2 AND device = ?4 GROUP BY bucket ORDER BY bucket
+            """, [.int(start), .int(HistorySQL.minute(until)), .int(Int64(step)), .text(device)]) {
+                let minute = start + sqlite3_column_int64($0, 0) * Int64(step)
+                return SSDPoint(device: device, date: Date(timeIntervalSince1970: Double(minute * 60)),
+                                seconds: sqlite3_column_double($0, 2) / 1000, written: sqlite3_column_double($0, 1))
+            }
     }
 
     func disk(since: Date, until: Date, step: Int) throws -> DiskReport {

@@ -92,6 +92,7 @@ struct RawSample: Sendable {
     let swapUsed: UInt64
     let memoryUsed: UInt64
     let estimatedUptimeNanos: UInt64?
+    var ssds: [SSDDevice]?
     /// 仍在进程表中但本拍未读到数据，避免将漏采误判为退出。
     var unreadable: Set<ProcessIdentity> = []
     /// 按子进程 PID 保存本拍仍可核实的负责进程，不补造资源读数。
@@ -173,7 +174,7 @@ enum Sampler {
         psCache: PSCache? = nil
     ) -> RawSample {
         let table = processTable()
-        let sample = take(
+        var sample = take(
             includeEstimated: includeEstimated,
             psCache: psCache,
             myUID: getuid(),
@@ -189,6 +190,7 @@ enum Sampler {
             swapUsed: (sysctlValue("vm.swapusage") as xsw_usage?)?.xsu_used ?? 0,
             memoryUsed: memoryUsed()
         )
+        sample.ssds = SSDDevice.sample()
         pathCache.prune(keeping: Set(table.map { PathCacheKey(pid: $0.pid, started: $0.started, name: $0.name) }))
         return sample
     }

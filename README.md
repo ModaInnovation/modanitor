@@ -59,6 +59,7 @@ Traditional Mac system monitors show CPU, memory, and battery charts well, but l
 ### App-Grouped Usage & Lazy Dev/AI Attribution
 
 - **Disk activity** tracks process disk reads and logical writes, including repeated overwrites. Sort by live rates or today's totals. Expand an app and select a PID to see its trend, or review totals and average rates over 1 hour, 24 hours, 7 days or 30 days.
+- Switch to **SSD health** in **Disk activity** to compare whole-drive write rates over the same period. Where available, read NVMe SMART critical warnings, estimated endurance used and lifetime host writes without administrator access.
 - **Sustained write alerts** are off by default. Enable and adjust them in **Disk activity** or **General**. The default threshold is 1 MB/s of logical writes across an app’s processes for 5 minutes. Brief spikes are filtered out. Each episode alerts once. Alerts rearm after 30 seconds below 80% of the threshold or a full monitoring window below the threshold. Click the notification to inspect the app and its PIDs. Expand an app to mute it and restore alerts from either settings panel.
 - **File tracing** starts from the file icon beside a running app or PID in **Disk activity**. Authorize a 30-second trace and sort by read or write counts or bytes to spot repeated overwrites. Stop anytime and review results until you close the sheet.
 - **Responsible-app grouping**: Rolls scattered helper processes, background services, and Apple Virtualization VMs (`com.apple.Virtualization.VirtualMachine`) up under the outermost `.app` that opened them, showing combined memory, CPU cores, process count, and **Started by** parent chains.
@@ -119,11 +120,13 @@ Prefer one place to install and update all Moda utilities? Download [Moda Hub](h
 - **Process grouping**: Grouping child processes under their launching app relies on an undocumented Apple interface (`responsibility_get_pid_responsible_for_pid`). If macOS removes it, processes fall back to individual accounting.
 - **Safe termination**: **Quit** and **Stop** always send normal termination requests (`terminate()` / `SIGTERM`) and never force-quit.
 - Disk activity requires two consecutive readings. Cached reads and short-lived processes can be missed. Logical writes can differ from physical SSD writes. Historical rates use the total observed time in the selected range.
+- SSD trends use changes in IOKit block driver counters. Sampling starts a new baseline after sleep, a disconnect or a counter reset. SMART host writes use 512,000 bytes per unit. Actual NAND writes are unknown. Some external drives expose neither a solid-state media type nor health data.
 - File tracing counts successful read and write calls per path and process, including cache hits. It covers your processes present at the start and stops when any exits. Memory-mapped I/O and short-lived activity can be missed. Calls without a verified path or process are omitted.
 
 ## Privacy & Permissions
 
 - Disk activity is aggregated by minute and kept on this Mac for 30 days. **Clear history** in **History** clears disk activity along with usage and power history.
+- SSD history stores a device key, observed time and bytes written. A digest of the model and serial number links readings locally. Without a unique identifier, history covers only the current connection and app session.
 - **Optional file tracing** uses macOS administrator authorization for `fs_usage`. It reads paths and call metadata only. Results stay in memory on your Mac for the current trace.
 - **100% local storage**: Usage history (`history.sqlite`, 7-day rolling retention, skipping tiny processes below 50 MB / 0.02 cores) and slowdown logs (`slowdowns.json`, 30-day retention) are stored only under `~/Library/Application Support/modaNitor/` on your Mac and can be cleared anytime from the app.
 - **No accounts, no telemetry**: `modaNitor` collects no analytics and disables Sparkle system profiling (`SUEnableSystemProfiling = false`).

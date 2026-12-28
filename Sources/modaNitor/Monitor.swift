@@ -109,6 +109,9 @@ final class Monitor: ObservableObject {
     private var logStorage: SlowdownLog
     private var accumulator = MinuteAccumulator()
     private(set) var disk = DiskActivity()
+    private(set) var ssd = SSDActivity()
+    var drives: [SSDDevice]? { previous?.ssds }
+    var sampleDate: Date? { previousDate }
     private var historyWrite: Task<Void, Never>?
     private var pendingHistory: [HistoryBatch] = []
     private var restoredDay: Date?
@@ -199,6 +202,7 @@ final class Monitor: ObservableObject {
     private func resetOnPowerTransition(finishLog: Bool, restartLoop: Bool) {
         sampleGeneration &+= 1; previous = nil; psCache = nil
         disk.pause()
+        ssd.pause()
         if finishLog, finishLogStorage() { saveLog() }
         if restartLoop, !stopped, loop != nil { start() }
     }
@@ -252,14 +256,17 @@ final class Monitor: ObservableObject {
         // 不阻塞主线程，把尚未满一分钟的数据和卡顿记录交给后台刷盘并由调用方按需等待。
         guard firstStop else { return nil }
         let prior = historyWrite
-        guard accumulator.minute != nil || disk.pending != nil || logWrite != nil || prior != nil else { return nil }
+        guard accumulator.minute != nil || disk.pending != nil || ssd.hasPending || logWrite != nil || prior != nil else { return nil }
         historyWrite = Task {
             // 正在清空时，等删除事务确定提交或回滚后再接手剩余数据。
             await prior?.value
             let pending = accumulator.flush()
             let pendingDisk = disk.flush()
-            if let minute = pending?.minute ?? pendingDisk.map({ Int($0.date.timeIntervalSince1970 / 60) }) {
-                pendingHistory.append(HistoryBatch(minute: minute, rows: pending?.rows ?? [:], disk: pendingDisk.map { [$0] } ?? []))
+            let drives = ssd.flush()
+            let date = pendingDisk?.date ?? drives.first?.date
+            if let minute = pending?.minute ?? date.map({ Int($0.timeIntervalSince1970 / 60) }) {
+                pendingHistory.append(HistoryBatch(minute: minute, rows: pending?.rows ?? [:],
+                                                   disk: pendingDisk.map { [$0] } ?? [], drives: drives))
             }
             await persistHistory()
             await logWrite?.value
@@ -310,10 +317,11 @@ final class Monitor: ObservableObject {
         if restored != nil { restoredDay = day }
         if disk.today.date != day, restored == nil { restored = DiskBucket(date: day) }
         let finishedDisk = disk.record(interval, restored: restored)
+        let finishedDrives = ssd.record(interval)
         snapshot = next
         onDiskInterval?(interval, next)
         feedLog(next, at: now)
-        record(next, at: now, disk: finishedDisk)
+        record(next, at: now, disk: finishedDisk, drives: finishedDrives)
         guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
         onUpdate?()
         return true
@@ -422,15 +430,16 @@ final class Monitor: ObservableObject {
 
     var slowdowns: [Slowdown] { (logStorage.current.map { [$0] } ?? []) + logStorage.events }
 
-    private func record(_ snapshot: Snapshot, at now: Date, disk: [DiskBucket]) {
+    private func record(_ snapshot: Snapshot, at now: Date, disk: [DiskBucket], drives: [SSDPoint]) {
         let minute = Int(now.timeIntervalSince1970 / 60)
         let finished = accumulator.add(snapshot.apps, at: now)
         // 系统的功耗读数本身就更新得慢，每分钟记一次就够。
         let writePower = minute != powerMinute && snapshot.power.hasBattery && snapshot.power.percent != nil
         powerMinute = minute
-        guard finished != nil || writePower || !disk.isEmpty else { return }
-        let batch = HistoryBatch(minute: finished?.minute ?? (disk.isEmpty ? minute : minute - 1), rows: finished?.rows ?? [:],
-                                 powerMinute: writePower ? minute : nil, power: writePower ? snapshot.power : nil, disk: disk)
+        guard finished != nil || writePower || !disk.isEmpty || !drives.isEmpty else { return }
+        let batch = HistoryBatch(minute: finished?.minute ?? (disk.isEmpty && drives.isEmpty ? minute : minute - 1),
+                                 rows: finished?.rows ?? [:], powerMinute: writePower ? minute : nil,
+                                 power: writePower ? snapshot.power : nil, disk: disk, drives: drives)
         // 写盘放到后台，避免这一分钟落盘拖住下一轮采样。
         let prior = historyWrite
         historyWrite = Task {
@@ -443,7 +452,7 @@ final class Monitor: ObservableObject {
     private func persistHistory() async {
         // 每次最多重试一次，后续随下一批或退出再试。连续失败六次的批次报告后淘汰。
         for _ in 0..<2 where !pendingHistory.isEmpty {
-            let saved = pendingHistory.last { !$0.rows.isEmpty || !$0.disk.isEmpty }?.minute
+            let saved = pendingHistory.last { !$0.rows.isEmpty || !$0.disk.isEmpty || !$0.drives.isEmpty }?.minute
             do {
                 let result = try await history.save(pendingHistory)
                 pendingHistory = result.pending
@@ -505,6 +514,7 @@ final class Monitor: ObservableObject {
                 let vacuumError = try await history.clear()
                 previous = nil
                 disk = DiskActivity()
+                ssd = SSDActivity()
                 restoredDay = nil
                 accumulator = MinuteAccumulator()
                 powerMinute = 0
@@ -515,6 +525,10 @@ final class Monitor: ObservableObject {
         }
         historyWrite = clear
         await clear.value
+    }
+
+    func ssdPoints(_ device: String, range: HistoryRange, end: Date) async throws -> [SSDPoint] {
+        try await history.ssd(device, since: end - range.seconds, until: end, step: range.step)
     }
 
     func diskReport(since: Date, until: Date, step: Int) async -> DiskReport {

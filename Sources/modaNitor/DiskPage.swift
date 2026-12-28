@@ -4,14 +4,15 @@ import ModaDesign
 import SwiftUI
 
 extension Format {
-    static func disk(_ bytes: Double, rate: Bool = false) -> String {
+    static func disk(_ bytes: Double, rate: Bool = false, precise: Bool = false) -> String {
         let units = ["B", "KB", "MB", "GB", "TB", "PB"]
         var value = bytes, index = 0
         while value >= 1000, index < units.count - 1 {
             value /= 1000
             index += 1
         }
-        let number = String(format: value < 10 && index > 0 ? "%.1f" : "%.0f", value)
+        let decimals = precise && index > 0 ? 2 : (value < 10 && index > 0 ? 1 : 0)
+        let number = String(format: "%.*f", decimals, value)
         return "\(number) \(units[index])" + (rate ? "/s" : "")
     }
 }
@@ -30,10 +31,50 @@ struct DiskPage: View {
     @ViewState private var expanded: String?
     @ViewState private var selected: DiskProcess?
     @ViewState private var showAll = false
+    @ViewState private var showSSD = false
+    @ViewState private var driveID: String?
 
     private var live: Bool { range == .live }
 
     var body: some View {
+        let drives = monitor.drives ?? []
+        let selectedDrive = drives.first { $0.id == driveID } ?? drives.first
+        HStack {
+            ModaSegmentedPicker(tr("查看", "View"), selection: $showSSD, options: [false, true]) {
+                $0 ? tr("SSD 健康", "SSD health") : tr("应用与进程", "Apps & PIDs")
+            }
+            if showSSD, let selectedDrive {
+                Spacer()
+                if drives.count > 1 {
+                    ModaMenuPicker(tr("设备", "Drive"), selection: Binding(get: { selectedDrive.id }, set: { driveID = $0 }),
+                                   options: drives.map(\.id)) { id in drives.first { $0.id == id }?.label ?? "—" }
+                } else {
+                    Text(selectedDrive.label).font(ModaTypography.caption)
+                }
+            }
+        }
+        .onChange(of: range) { _, _ in
+            column = live ? .writeRate : .written
+            ascending = false
+            history = nil
+        }
+        if showSSD {
+            if let selectedDrive {
+                SSDPage(monitor: monitor, clock: clock, device: selectedDrive, range: $range)
+                    .id("\(selectedDrive.id)-\(selectedDrive.connection)")
+            } else {
+                ModaEmptyState(symbol: "internaldrive", title: tr("暂无可用的 SSD 读数", "SSD readings unavailable"),
+                               message: monitor.drives == nil
+                                ? tr("暂时无法读取设备列表。", "The drive list is unavailable.")
+                                : tr("系统未识别出可读取的固态整盘。", "No readable drive was identified as an SSD."))
+                    .frame(maxWidth: .infinity)
+            }
+        } else {
+            applications
+        }
+    }
+
+    @ViewBuilder private var applications: some View {
         ModaSettingsCard {
             WriteAlertControls(notifications: notifications, expanded: false)
         }
@@ -43,11 +84,6 @@ struct DiskPage: View {
             ModaSegmentedPicker(tr("时间范围", "Range"), selection: $range, options: HistoryRange.allCases) { $0.title }
                 .controlSize(.small)
             SearchField(text: $query)
-        }
-        .onChange(of: range) { _, _ in
-            column = live ? .writeRate : .written
-            ascending = false
-            history = nil
         }
         .onChange(of: query) { _, _ in
             expanded = nil
