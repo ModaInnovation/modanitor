@@ -19,6 +19,7 @@ extension Format {
 struct DiskPage: View {
     @ObservedObject var monitor: Monitor
     @ObservedObject var clock: HistoryClock
+    @ObservedObject var trace: FileTrace
     @Binding var query: String
     @ViewState private var range = HistoryRange.live
     @ViewState private var history: DiskReport?
@@ -44,6 +45,9 @@ struct DiskPage: View {
         .onChange(of: query) { _, _ in
             expanded = nil
             selected = nil
+        }
+        .sheet(item: $trace.target) { target in
+            TraceSheet(target: target, trace: trace, monitor: monitor)
         }
         .task(id: range.reloadToken(savedMinute: clock.savedMinute)) {
             guard !live else { return }
@@ -81,6 +85,7 @@ struct DiskPage: View {
                     HStack(spacing: 5) {
                         Text(tr("应用", "App")).frame(maxWidth: .infinity, alignment: .leading)
                         ForEach(DiskColumn.allCases, id: \.self) { header($0) }
+                        Text(tr("文件", "Files")).frame(width: 27)
                     }
                     .font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet).frame(height: 32)
                     LazyVStack(spacing: 0) {
@@ -133,6 +138,33 @@ struct DiskPage: View {
 
     @ViewBuilder private func row(_ app: DiskApp) -> some View {
         let open = expanded == app.id
+        HStack(spacing: 5) {
+            appButton(app, open: open)
+            traceButton(app, process: nil)
+        }
+        ForEach(open ? app.processes : app.matches) { row in
+            HStack(spacing: 5) {
+                processButton(row, app: app)
+                traceButton(app, process: row.id)
+            }
+        }
+    }
+
+    private func traceButton(_ app: DiskApp, process: DiskProcess?) -> some View {
+        let target = TraceTarget(app: app.id, name: app.name, process: process)
+        let enabled = !target.members(in: monitor.snapshot).isEmpty
+        let name = process?.label ?? app.name
+        return Button { trace.target = target } label: {
+            Image(systemName: "doc.text.magnifyingglass").frame(width: 27, height: 27).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).foregroundStyle(ModaTheme.accentText)
+        .disabled(!enabled).opacity(enabled ? 1 : 0.3)
+        .accessibilityLabel(tr("追踪 \(name) 的文件读写", "Trace files for \(name)"))
+        .help(enabled ? tr("追踪 \(name) 的文件读写", "Trace files for \(name)")
+              : tr("当前用户没有可追踪的运行中进程。", "No eligible running process for this user."))
+    }
+
+    private func appButton(_ app: DiskApp, open: Bool) -> some View {
         Button {
             expanded = open ? nil : app.id
             selected = nil
@@ -148,27 +180,28 @@ struct DiskPage: View {
         }
         .buttonStyle(.plain).help(app.name)
         .accessibilityHint(open ? tr("收起进程", "Hide processes") : tr("展开进程并查看曲线", "Show processes and chart"))
-        ForEach(open ? app.processes : app.matches) { row in
-            let process = row.id
-            Button {
-                expanded = app.id
-                selected = selected == process ? nil : process
-            } label: {
-                HStack(spacing: 5) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(verbatim: process.name).lineLimit(1).truncationMode(.middle)
-                        Text(verbatim: "PID \(process.identity.pid)").font(.system(size: 10, design: .monospaced))
-                    }
-                    .padding(.leading, 16).frame(maxWidth: .infinity, alignment: .leading)
-                    numbers(row.amounts)
+    }
+
+    private func processButton(_ row: DiskRow, app: DiskApp) -> some View {
+        let process = row.id
+        return Button {
+            expanded = app.id
+            selected = selected == process ? nil : process
+        } label: {
+            HStack(spacing: 5) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: process.name).lineLimit(1).truncationMode(.middle)
+                    Text(verbatim: "PID \(process.identity.pid)").font(.system(size: 10, design: .monospaced))
                 }
-                .font(ModaTypography.caption)
-                .foregroundStyle(selected == process ? ModaTheme.accentText : ModaTheme.quiet)
-                .frame(minHeight: 36).contentShape(Rectangle())
+                .padding(.leading, 16).frame(maxWidth: .infinity, alignment: .leading)
+                numbers(row.amounts)
             }
-            .buttonStyle(.plain).help(process.label + " · " + Date(timeIntervalSince1970: Double(process.identity.started) / 1e6).formatted())
-            .accessibilityAddTraits(selected == process ? .isSelected : [])
+            .font(ModaTypography.caption)
+            .foregroundStyle(selected == process ? ModaTheme.accentText : ModaTheme.quiet)
+            .frame(minHeight: 36).contentShape(Rectangle())
         }
+        .buttonStyle(.plain).help(process.label + " · " + Date(timeIntervalSince1970: Double(process.identity.started) / 1e6).formatted())
+        .accessibilityAddTraits(selected == process ? .isSelected : [])
     }
 
     private func numbers(_ amounts: DiskAmounts) -> some View {
