@@ -126,7 +126,7 @@ Prefer one place to install and update all Moda utilities? Download [Moda Hub](h
 ## Privacy & Permissions
 
 - Disk activity is aggregated by minute and kept on this Mac for 30 days. **Clear history** in **History** clears disk activity along with usage and power history.
-- SSD history stores a device key, observed time and bytes written. A digest of the model and serial number links readings locally. Without a unique identifier, history covers only the current connection and app session.
+- SSD history stores a device key, observed time and bytes written. The key is a local digest of capacity and the whole-drive UUID, falling back to model and serial number on direct connections. Missing or conflicting identities limit history to the current connection and app session. Conflicting keys expire with history.
 - **Optional file tracing** uses macOS administrator authorization for `fs_usage`. It reads paths and call metadata only. Results stay in memory on your Mac for the current trace.
 - **100% local storage**: Usage history (`history.sqlite`, 7-day rolling retention, skipping tiny processes below 50 MB / 0.02 cores) and slowdown logs (`slowdowns.json`, 30-day retention) are stored only under `~/Library/Application Support/modaNitor/` on your Mac and can be cleared anytime from the app.
 - **No accounts, no telemetry**: `modaNitor` collects no analytics and disables Sparkle system profiling (`SUEnableSystemProfiling = false`).

@@ -110,6 +110,8 @@ final class Monitor: ObservableObject {
     private var accumulator = MinuteAccumulator()
     private(set) var disk = DiskActivity()
     private(set) var ssd = SSDActivity()
+    private var ssdConflicts: Set<String>?
+    private var pendingSSDConflicts: Set<String> = []
     var drives: [SSDDevice]? { previous?.ssds }
     var sampleDate: Date? { previousDate }
     private var historyWrite: Task<Void, Never>?
@@ -274,6 +276,31 @@ final class Monitor: ObservableObject {
         return historyWrite
     }
 
+    private func identifySSDs(_ devices: [SSDDevice], at date: Date, generation: UInt64) async -> [SSDDevice] {
+        guard generation == sampleGeneration, !devices.isEmpty else { return [] }
+        var seen = Set<String>()
+        for device in devices where !device.temporary && !device.id.isEmpty {
+            if !seen.insert(device.id).inserted, ssdConflicts?.contains(device.id) != true {
+                pendingSSDConflicts.insert(device.id)
+            }
+        }
+        if (ssdConflicts == nil && !seen.isEmpty) || !pendingSSDConflicts.isEmpty {
+            do {
+                let keys = try await history.ssdConflicts(adding: pendingSSDConflicts, at: date)
+                guard generation == sampleGeneration else { return [] }
+                ssdConflicts = keys
+                pendingSSDConflicts.removeAll()
+            } catch {
+                onSaveFailure?(error)
+            }
+        }
+        // 读库失败时不能假定历史键可信。写冲突记录失败时，本次运行也要隔离并重试。
+        let blocked = (ssdConflicts ?? seen).union(pendingSSDConflicts)
+        return devices.map { device in
+            device.id.isEmpty || blocked.contains(device.id) ? device.isolated : device
+        }
+    }
+
     @discardableResult
     func tick(now: Date = Date()) async -> Bool {
         guard !sampling, !stopped, !clearingHistory, !Task.isCancelled else { return false }
@@ -287,7 +314,10 @@ final class Monitor: ObservableObject {
         let currentCache = psCache
         let provider = sampleProvider
         let (raw, next, refreshedPS, interval) = await Task.detached(priority: .utility) {
-            let (raw, next, refreshed) = provider(before, watched, slowActive, currentCache, now)
+            var (raw, next, refreshed) = provider(before, watched, slowActive, currentCache, now)
+            if let devices = raw.ssds {
+                raw.ssds = await self.identifySSDs(devices, at: now, generation: generation)
+            }
             let interval = DiskInterval(raw, since: before, owners: next.ownerByPID, at: now, previousDate: beforeDate)
             return (raw, next, refreshed, interval)
         }.value
@@ -515,6 +545,8 @@ final class Monitor: ObservableObject {
                 previous = nil
                 disk = DiskActivity()
                 ssd = SSDActivity()
+                ssdConflicts = nil
+                pendingSSDConflicts.removeAll()
                 restoredDay = nil
                 accumulator = MinuteAccumulator()
                 powerMinute = 0

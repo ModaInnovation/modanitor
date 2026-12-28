@@ -2,7 +2,6 @@ import CNVMe
 import CryptoKit
 import Foundation
 import IOKit
-import os
 
 enum SSDHealth: Equatable, Sendable {
     case smart(warning: UInt8, used: UInt8, hostBytes: Double?)
@@ -43,28 +42,12 @@ struct SSDDevice: Identifiable, Sendable {
 
     // 仅在进程内保留本次连接的随机前缀，避免重启后复用注册表编号。
     private static let session = UUID().uuidString
-    private static let ambiguous = OSAllocatedUnfairLock(initialState: Set<String>())
     var temporary: Bool { id.hasPrefix("~") }
 
-    static func identify(_ devices: [Self]) -> [Self] {
-        // 同一转接器型号可能为多块盘提供相同序列号。拔走其中一块后也不能复用旧历史。
-        let conflicts = ambiguous.withLock { keys in
-            for (key, group) in Dictionary(grouping: devices, by: \.id) where group.count > 1 {
-                keys.insert(key)
-            }
-            return keys
-        }
-        var result = devices
-        for index in result.indices {
-            let device = result[index]
-            if device.id.isEmpty || conflicts.contains(device.id) {
-                result[index].id = "~" + digest("\(session)-\(device.connection)")
-            }
-        }
-        return result.sorted { a, b in
-            if (a.builtIn == true) != (b.builtIn == true) { return a.builtIn == true }
-            return a.name < b.name
-        }
+    var isolated: Self {
+        var copy = self
+        copy.id = "~" + Self.digest("\(Self.session)-\(connection)")
+        return copy
     }
 
     static func sample() -> [Self]? {
@@ -77,7 +60,11 @@ struct SSDDevice: Identifiable, Sendable {
             defer { IOObjectRelease(driver) }
             if let device = read(driver: driver) { devices.append(device) }
         }
-        return IOIteratorIsValid(iterator) != 0 ? identify(devices) : nil
+        guard IOIteratorIsValid(iterator) != 0 else { return nil }
+        return devices.sorted { a, b in
+            if (a.builtIn == true) != (b.builtIn == true) { return a.builtIn == true }
+            return a.name < b.name
+        }
     }
 
     private static func property(_ entry: io_registry_entry_t, _ key: String) -> Any? {
@@ -114,18 +101,27 @@ struct SSDDevice: Identifiable, Sendable {
             let capable = property(device, "NVMe SMART Capable") as? Bool == true
                 && IORegistryEntryGetRegistryEntryID(device, &service) == KERN_SUCCESS
             let serviceID = capable ? service : nil
-            return Self(id: historyID(info), connection: connection, name: name,
-                        capacity: property(media, "Size") as? UInt64, builtIn: builtIn,
-                        readHealth: { SSDHealth.read(service: serviceID) }, written: stats?["Bytes (Write)"] as? UInt64)
+            let capacity = property(media, "Size") as? UInt64
+            let id = historyID(info, capacity: capacity, mediaUUID: property(media, "UUID") as? String,
+                               interconnect: bus?["Physical Interconnect"] as? String)
+            let drive = Self(id: id, connection: connection, name: name, capacity: capacity, builtIn: builtIn,
+                             readHealth: { SSDHealth.read(service: serviceID) }, written: stats?["Bytes (Write)"] as? UInt64)
+            return id.isEmpty ? drive.isolated : drive
         }
         return nil
     }
 
-    static func historyID(_ info: [String: Any]) -> String {
-        guard let serial = (info["Serial Number"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+    static func historyID(_ info: [String: Any], capacity: UInt64?, mediaUUID: String?, interconnect: String?) -> String {
+        guard let capacity, capacity > 0 else { return "" }
+        // 只认整盘介质 UUID。USB 等桥接总线可能只提供转接器的型号和序列号。
+        if let uuid = mediaUUID.flatMap(UUID.init(uuidString:)), Set(uuid.uuidString).count > 2 {
+            return digest("media\0\(uuid.uuidString)\0\(capacity)")
+        }
+        guard let interconnect, ["Apple Fabric", "PCI-Express", "PCI", "SATA", "ATA"].contains(interconnect),
+              let model = info["Product Name"] as? String, !model.isEmpty,
+              let serial = (info["Serial Number"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               Set(serial).count > 1, !["unknown", "none", "n/a"].contains(serial.lowercased()) else { return "" }
-        let model = info["Product Name"] as? String ?? ""
-        return digest("\(model)\0\(serial)")
+        return digest("drive\0\(model)\0\(serial)\0\(capacity)")
     }
 
     private static func digest(_ key: String) -> String {

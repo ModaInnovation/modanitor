@@ -289,6 +289,7 @@ actor HistoryStore {
                 DELETE FROM disk_source;
                 DELETE FROM disk_time;
                 DELETE FROM ssd_sample;
+                DELETE FROM ssd_conflict;
                 COMMIT;
                 """)
         } catch {
@@ -296,6 +297,16 @@ actor HistoryStore {
             throw error
         }
         do { try writer.run("VACUUM"); return nil } catch { return error }
+    }
+
+    // 首次采样或发现新冲突时同步，避免每拍读库。即使还没有写入增量也要记住冲突。
+    func ssdConflicts(adding keys: Set<String>, at date: Date) throws -> Set<String> {
+        try open()
+        for key in keys {
+            try writer.run("INSERT OR REPLACE INTO ssd_conflict (device, minute) VALUES (?, ?)",
+                           [.text(key), .int(HistorySQL.minute(date))])
+        }
+        return Set(try writer.query("SELECT device FROM ssd_conflict") { HistorySQL.text($0, 0) })
     }
 
     // MARK: 查询（只读连接，不占用写入 actor）
@@ -399,6 +410,7 @@ actor HistoryStore {
         try writer.run("DELETE FROM disk_sample WHERE minute < ?", [.int(cutoff)])
         try writer.run("DELETE FROM disk_time WHERE minute < ?", [.int(cutoff)])
         try writer.run("DELETE FROM ssd_sample WHERE minute < ?", [.int(cutoff)])
+        try writer.run("DELETE FROM ssd_conflict WHERE minute < ?", [.int(cutoff)])
         try writer.run("DELETE FROM disk_source WHERE last_hour < ?", [.int(cutoff / 60)])
         ids = [:]
         lastPrune = minute
@@ -452,6 +464,7 @@ actor HistoryStore {
                     reads INTEGER NOT NULL, writes INTEGER NOT NULL, PRIMARY KEY(minute, source)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS ssd_sample (minute INTEGER NOT NULL, device TEXT NOT NULL,
                     writes INTEGER NOT NULL, millis INTEGER NOT NULL, PRIMARY KEY(minute, device)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS ssd_conflict (device TEXT PRIMARY KEY, minute INTEGER NOT NULL) WITHOUT ROWID;
                 """)
         } catch {
             writer.close()

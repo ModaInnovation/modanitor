@@ -1,4 +1,5 @@
 import Charts
+import Combine
 import ModaAppCore
 import ModaDesign
 import SwiftUI
@@ -10,6 +11,30 @@ extension SSDDevice {
     }
 }
 
+// 设置窗口关闭后仍保留视图。菜单弹窗也会加快采样，不能用采样频率判断本页是否可见。
+private struct SSDWindowVisibility: NSViewRepresentable {
+    @Binding var visible: Bool
+
+    final class Observer: NSView {
+        var visibility: Binding<Bool>?
+        private var observation: AnyCancellable?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            observation = nil
+            guard let window else { return }
+            observation = window.publisher(for: \.isVisible)
+                .combineLatest(window.publisher(for: \.isMiniaturized)) { $0 && !$1 }
+                .removeDuplicates()
+                .receive(on: RunLoop.main)
+                .sink { [weak self] in self?.visibility?.wrappedValue = $0 }
+        }
+    }
+
+    func makeNSView(context: Context) -> Observer { Observer() }
+    func updateNSView(_ view: Observer, context: Context) { view.visibility = $visible }
+}
+
 struct SSDPage: View {
     @ObservedObject var monitor: Monitor
     @ObservedObject var clock: HistoryClock
@@ -17,6 +42,7 @@ struct SSDPage: View {
     @Binding var range: HistoryRange
     @ViewState private var health: SSDHealth?
     @ViewState private var checked: Date?
+    @ViewState private var visible = false
     @ViewState private var history: (range: HistoryRange, end: Date, points: [SSDPoint])?
     @ViewState private var readFailed = false
 
@@ -36,7 +62,9 @@ struct SSDPage: View {
             .font(ModaTypography.caption)
         }
         // 只在查看当前设备时查询 SMART，日常轮询只取注册表计数。
-        .task(id: Int(now.timeIntervalSince1970 / 300)) {
+        .background(SSDWindowVisibility(visible: $visible))
+        .task(id: visible ? Int(now.timeIntervalSince1970 / 300) : nil) {
+            guard visible, !Task.isCancelled else { return }
             let next = await Task.detached(priority: .utility, operation: device.readHealth).value
             guard !Task.isCancelled else { return }
             health = next
