@@ -35,8 +35,8 @@ struct TraceCount {
     var calls = 0
     var bytes: UInt64? = 0
 
-    mutating func add(_ amount: UInt64?) {
-        calls += 1
+    mutating func add(_ amount: UInt64?, count: Int = 1) {
+        calls += count
         if let bytes, let amount { self.bytes = bytes + amount }
         else { bytes = nil }
     }
@@ -47,6 +47,7 @@ struct TraceRow: Identifiable {
     var read = TraceCount()
     var write = TraceCount()
     var last = ""
+    var sequence = 0
 }
 
 enum TraceColumn: CaseIterable {
@@ -84,34 +85,69 @@ struct TraceReport {
     var status = TraceStatus.ready
     var rows: [TraceFile: TraceRow] = [:]
     var unattributed = 0
+
+    mutating func merge(_ row: TraceRow) {
+        var total = rows[row.id] ?? TraceRow(id: row.id)
+        total.read.add(row.read.bytes, count: row.read.calls)
+        total.write.add(row.write.bytes, count: row.write.calls)
+        if row.sequence > total.sequence {
+            total.last = row.last
+            total.sequence = row.sequence
+        }
+        rows[row.id] = total
+    }
 }
 
 private struct TraceVnode: Equatable {
     let path: String
     let device: UInt32
     let inode: UInt64
+    let directory: Bool
+
+    init?(_ info: inout vnode_info_path) {
+        let stat = info.vip_vi.vi_stat
+        directory = stat.vst_mode & S_IFMT == S_IFDIR
+        guard directory || stat.vst_mode & S_IFMT == S_IFREG else { return nil }
+        let name = withUnsafeBytes(of: &info.vip_path) { bytes -> String? in
+            guard bytes.first == UInt8(ascii: "/"), let start = bytes.baseAddress,
+                  let end = memchr(start, 0, bytes.count) else { return nil }
+            return String(bytes: bytes.prefix(start.distance(to: end)), encoding: .utf8)
+        }
+        guard let name else { return nil }
+        path = name
+        device = stat.vst_dev
+        inode = stat.vst_ino
+    }
+
+    static func workingDirectory(_ pid: pid_t) -> Self? {
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+        return TraceVnode(&info.pvi_cdir)
+    }
 
     // 宽格式用空格补齐路径列，真实文件名也可以以空格结尾。只用内核给出的路径确定边界。
-    func matches(_ printed: Substring, pid: pid_t, openAt: Bool) -> Bool {
+    func matches(_ printed: Substring, relativeTo base: TraceVnode?) -> Bool {
         var input = printed
-        var directory = AT_FDCWD
-        if openAt, input.first != "/" {
-            guard input.first == "[", let separator = input.range(of: "]/"),
-                  let fd = Int32(input[..<separator.lowerBound].dropFirst()) else { return false }
-            directory = fd
-            input = input[separator.upperBound...]
-        }
         let name: String
         if input.first == "/" {
             name = input.hasPrefix("/var/") || input.hasPrefix("/tmp/") || input.hasPrefix("/etc/")
                 ? "/private" + input : String(input)
         } else {
-            // 相对路径必须能从目标进程的工作目录或 openat 的目录描述符还原，不能只比文件名。
-            let base = directory == AT_FDCWD ? DevAttribution.workingDirectory(for: pid)
-                : TraceDescriptor(pid: pid, fd: directory).vnode(type: S_IFDIR)?.path
-            guard let base, base.hasPrefix("/") else { return false }
-            while input.hasPrefix("./") { input = input.dropFirst(2) }
-            name = (base == "/" ? "/" : base + "/") + input
+            guard let base, base.directory else { return false }
+            var parent = base.path
+            while input.hasPrefix("./") || input.hasPrefix("../") {
+                if input.hasPrefix("../") {
+                    parent = (parent as NSString).deletingLastPathComponent
+                    input = input.dropFirst(3)
+                } else {
+                    input = input.dropFirst(2)
+                }
+            }
+            if directory && input.first == "." && input.dropFirst().allSatisfy({ $0 == " " }) {
+                return parent == base.path ? self == base : path == parent
+            }
+            name = (parent == "/" ? "/" : parent + "/") + input
         }
         return name.hasPrefix(path) && name.dropFirst(path.count).allSatisfy { $0 == " " }
     }
@@ -121,34 +157,60 @@ private struct TraceDescriptor: Hashable {
     let pid: pid_t
     let fd: Int32
 
-    func vnode(type: mode_t = S_IFREG) -> TraceVnode? {
+    func vnode() -> TraceVnode? {
         var info = vnode_fdinfowithpath()
         let size = Int32(MemoryLayout.size(ofValue: info))
-        guard proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size,
-              info.pvip.vip_vi.vi_stat.vst_mode & S_IFMT == type else { return nil }
-        return withUnsafeBytes(of: info.pvip.vip_path) { bytes in
-            guard bytes.first == UInt8(ascii: "/"), let start = bytes.baseAddress,
-                  let end = memchr(start, 0, bytes.count),
-                  let path = String(bytes: bytes.prefix(start.distance(to: end)), encoding: .utf8) else { return nil }
-            let stat = info.pvip.vip_vi.vi_stat
-            return TraceVnode(path: path, device: stat.vst_dev, inode: stat.vst_ino)
-        }
+        guard proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size else { return nil }
+        return TraceVnode(&info.pvip)
     }
 }
 
 struct TraceEvents {
+    private struct Binding {
+        let node: TraceVnode
+        var fromSnapshot = false
+        var row: TraceRow?
+    }
+
     let members: [ProcessReading]
-    var report = TraceReport()
+    var status = TraceStatus.ready
+    private var settled = TraceReport()
+    private var paths: Set<TraceFile> = []
+    private var sequence = 0
     private var threads: [UInt64: ProcessReading] = [:]
-    private var files: [TraceDescriptor: TraceVnode] = [:]
+    private var directories: [pid_t: TraceVnode] = [:]
+    private var files: [TraceDescriptor: Binding] = [:]
+
+    // 每个存活的 FD 仅保留本代汇总，刷新时合并副本，跨缓冲区也能单独撤销有歧义的一代。
+    var report: TraceReport {
+        var result = settled
+        result.status = status
+        for binding in files.values {
+            if let row = binding.row { result.merge(row) }
+        }
+        return result
+    }
+
     private static let reads: Set<String> = ["read", "readv", "pread", "preadv"]
     private static let writes: Set<String> = [
         "write", "writev", "pwrite", "pwritev", "guarded_write_np", "guarded_pwrite_np", "guarded_writev_np"
     ]
     // 宽格式最后一个数字是线程 ID。进程名可含空格和点，不能按名称或最后一列的数字当 PID。
+    // chdir 不带 F 字段，调用名后 34 列空格再接路径。
     private static let record = try! NSRegularExpression(pattern:
-        #"^(\d\d:\d\d:\d\d)\.\d{6} +(\w+) +F=(\d+) +(.*) \d+\.\d{6} [ W] .*\.([0-9]+)$"#)
-    private static let opened = try! NSRegularExpression(pattern: #"^\([^\)]*\) +(.+)$"#)
+        #"^(\d\d:\d\d:\d\d)\.\d{6} +(\w+)(?: +F=(\d+) +| {34})(.*) \d+\.\d{6} [ W] .*\.([0-9]+)$"#)
+
+    // 标志位和分隔符共占 19 列。只跳过列内填充，保留路径的前导空格。
+    private static func openedPath(_ detail: String) -> Substring? {
+        guard detail.first == "(", let end = detail.firstIndex(of: ")") else { return nil }
+        let tail = detail[detail.index(after: end)...]
+        guard tail.first == " " else { return nil }
+        if let column = detail.index(detail.startIndex, offsetBy: 19, limitedBy: detail.endIndex),
+           column > tail.startIndex, tail[..<column].allSatisfy({ $0 == " " }) {
+            return detail[column...]
+        }
+        return tail.dropFirst(tail.hasPrefix("  ") ? 2 : 1)
+    }
 
     init(members: [ProcessReading]) {
         self.members = members
@@ -159,12 +221,14 @@ struct TraceEvents {
         let stride = MemoryLayout<proc_fdinfo>.stride
         var remaining = 4096
         for member in members {
+            guard !Task.isCancelled, remaining > 0 else { return }
+            directories[member.pid] = TraceVnode.workingDirectory(member.pid)
             let bytes = proc_pidinfo(member.pid, PROC_PIDLISTFDS, 0, &fds, Int32(stride * fds.count))
             for entry in fds.prefix(max(0, Int(bytes) / stride)) where entry.proc_fdtype == PROX_FDTYPE_VNODE {
                 guard remaining > 0, !Task.isCancelled else { return }
                 remaining -= 1
                 let key = TraceDescriptor(pid: member.pid, fd: entry.proc_fd)
-                files[key] = key.vnode()
+                files[key] = key.vnode().map { Binding(node: $0, fromSnapshot: true) }
             }
         }
     }
@@ -180,59 +244,117 @@ struct TraceEvents {
         return found
     }
 
+    private func openedNode(_ key: TraceDescriptor, detail: String, openAt: Bool) -> TraceVnode? {
+        guard var input = Self.openedPath(detail), let node = key.vnode() else { return nil }
+        var directory = AT_FDCWD
+        if openAt, input.first != "/" {
+            guard input.first == "[", let separator = input.range(of: "]/"),
+                  let fd = Int32(input[..<separator.lowerBound].dropFirst()) else { return nil }
+            directory = fd
+            input = input[separator.upperBound...]
+        }
+        var base: TraceVnode?
+        if input.first != "/" {
+            // 必须同时有快照或之前的事件作为依据，不能用当前目录倒推旧 open 的路径。
+            if directory == AT_FDCWD {
+                guard let cwd = directories[key.pid], cwd == TraceVnode.workingDirectory(key.pid) else { return nil }
+                base = cwd
+            } else {
+                let descriptor = TraceDescriptor(pid: key.pid, fd: directory)
+                guard let prior = files[descriptor]?.node, prior == descriptor.vnode() else { return nil }
+                base = prior
+            }
+        }
+        return node.matches(input, relativeTo: base) ? node : nil
+    }
+
+    private mutating func changeDirectory(thread: UInt64, fd: Int32?, path: String?) {
+        guard let pid = owner(thread)?.pid else { directories.removeAll(); return }
+        let previous = directories.removeValue(forKey: pid)
+        guard let current = TraceVnode.workingDirectory(pid) else { return }
+        if let path {
+            guard current.matches(path[...], relativeTo: previous) else { return }
+        } else {
+            guard let fd, files[TraceDescriptor(pid: pid, fd: fd)]?.node == current else { return }
+        }
+        directories[pid] = current
+    }
+
+    private mutating func retire(_ key: TraceDescriptor, observedEnd: Bool) {
+        guard let old = files.removeValue(forKey: key), let row = old.row else { return }
+        // close 或替换已经发生，当前 FD 却仍指向同一对象，旧 open 可能看到的是新一代。
+        // 两个文件名仅差尾空格时，宽格式甚至会完全相同。快照中的对象有独立的身份依据。
+        if observedEnd && !old.fromSnapshot && old.node == key.vnode() {
+            settled.unattributed += row.read.calls + row.write.calls
+        } else {
+            settled.merge(row)
+        }
+    }
+
     mutating func consume(_ line: String) {
-        if line.hasPrefix("fs_usage: buffer overrun") { report.status = .limited; return }
+        if line.hasPrefix("fs_usage: buffer overrun") { status = .limited; return }
         let source = line as NSString
         guard let match = Self.record.firstMatch(in: line, range: NSRange(location: 0, length: source.length)) else { return }
         func field(_ index: Int) -> String { source.substring(with: match.range(at: index)) }
         let call = field(2), detail = field(4)
+        guard !detail.hasPrefix("["), let tid = UInt64(field(5)) else { return }
+        let fd = match.range(at: 3).location == NSNotFound ? nil : Int32(field(3))
+        if call == "chdir" || call == "fchdir" {
+            changeDirectory(thread: tid, fd: fd, path: call == "chdir" ? detail : nil)
+            return
+        }
         let reading = Self.reads.contains(call), writing = Self.writes.contains(call)
         let opening = call.hasPrefix("open") || call.hasPrefix("guarded_open")
         let closing = call == "close" || call == "guarded_close_np"
         let copying = call == "dup" || call == "dup2"
-        guard reading || writing || opening || closing || copying, !detail.hasPrefix("["),
-              let fd = Int32(field(3)), let tid = UInt64(field(5)) else { return }
+        guard reading || writing || opening || closing || copying, let fd else { return }
 
         let destination = copying ? Int32(detail.dropFirst(2).prefix { $0 != " " }) : fd
         guard let destination else { return }
         guard let member = owner(tid) else {
-            if reading || writing { report.unattributed += 1 }
+            if reading || writing { settled.unattributed += 1 }
             else {
                 // 短命线程退出后无法查到所属进程，保守作废所有候选进程的这个描述符。
-                for member in members {
-                    let key = TraceDescriptor(pid: member.pid, fd: destination)
-                    files[key] = nil
-                }
+                for member in members { retire(TraceDescriptor(pid: member.pid, fd: destination), observedEnd: false) }
             }
             return
         }
         let key = TraceDescriptor(pid: member.pid, fd: fd)
-        if opening || closing {
-            files[key] = nil
-            if opening, let match = Self.opened.firstMatch(in: detail, range: NSRange(detail.startIndex..., in: detail)),
-               let range = Range(match.range(at: 1), in: detail),
-               let file = key.vnode(), file.matches(detail[range], pid: key.pid, openAt: call.contains("openat")) {
-                files[key] = file
+        if opening || closing || copying {
+            if copying && destination == fd { return }
+            let target = TraceDescriptor(pid: member.pid, fd: destination)
+            retire(target, observedEnd: true)
+            if opening, let node = openedNode(key, detail: detail, openAt: call.contains("openat")) {
+                files[key] = Binding(node: node)
+            } else if copying, let node = files[key]?.node, node == target.vnode() {
+                files[target] = Binding(node: node)
             }
-            if files.count > 4096 { report.status = .limited }
+            if files.count > 4096 { status = .limited }
             return
         }
 
-        if copying {
-            let other = TraceDescriptor(pid: member.pid, fd: destination)
-            files[other] = files[key]
-            if files.count > 4096 { report.status = .limited }
+        guard var binding = files[key], !binding.node.directory else { settled.unattributed += 1; return }
+        guard binding.node == key.vnode() else {
+            retire(key, observedEnd: false)
+            settled.unattributed += 1
             return
         }
-        // 文件描述符会复用，即使路径相同也要核对设备号和 inode。已关闭或无法核实时略过该次调用。
-        guard let bound = files[key], bound == key.vnode() else { report.unattributed += 1; return }
-        let file = TraceFile(path: bound.path, process: Usage.processName(member.path), pid: member.pid)
-        guard report.rows.count < 1000 || report.rows[file] != nil else { report.status = .limited; return }
+        var row: TraceRow
+        if let previous = binding.row {
+            row = previous
+        } else {
+            let file = TraceFile(path: binding.node.path, process: Usage.processName(member.path), pid: member.pid)
+            guard paths.count < 1000 || paths.contains(file) else { status = .limited; return }
+            paths.insert(file)
+            row = TraceRow(id: file)
+        }
         let bytes = detail.hasPrefix("B=0x") ? UInt32(detail.dropFirst(4).prefix { $0 != " " }, radix: 16) : nil
-        var row = report.rows[file] ?? TraceRow(id: file)
         if reading { row.read.add(bytes.map(UInt64.init)) }
         else { row.write.add(bytes.map(UInt64.init)) }
+        sequence += 1
+        row.sequence = sequence
         row.last = field(1)
-        report.rows[file] = row
+        binding.row = row
+        files[key] = binding
     }
 }

@@ -32,7 +32,8 @@ final class FileTraceTests: XCTestCase {
     private func event(_ call: String, _ detail: String, time: String = "10:20:30", thread: UInt64? = nil) -> String {
         var tid: UInt64 = 0
         pthread_threadid_np(nil, &tid)
-        return "\(time).123456  \(call)        \(detail)                     0.000012 W An.Editor 2.\(thread ?? tid)"
+        let gap = String(repeating: " ", count: call == "chdir" ? 34 : 8)
+        return "\(time).123456  \(call)\(gap)\(detail)                     0.000012 W An.Editor 2.\(thread ?? tid)"
     }
 
     func testOwnerAndPIDLifetime() {
@@ -90,47 +91,100 @@ final class FileTraceTests: XCTestCase {
         XCTAssertEqual(events.report.status, .limited)
     }
 
-    func testRelativeOpensAfterSnapshotRequireTheCorrectDirectory() throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: directory) }
+    private func directorySample(_ commands: String) throws -> (TraceEvents, UInt64, String) {
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("B"), withIntermediateDirectories: true)
         let child = Process(), input = Pipe(), output = Pipe()
         child.executableURL = URL(fileURLWithPath: "/bin/bash")
         child.environment = [:]
         child.currentDirectoryURL = directory
-        child.arguments = ["-c", #"read go && exec 5>'中文 db' 6>'中文 db ' 7<. 8<.. && echo ready && read stop"#]
+        child.arguments = ["-c", "exec 7<. 8<.. && echo init && read go && \(commands) && echo ready && read stop"]
         child.standardInput = input
         child.standardOutput = output
+        let exited = DispatchSemaphore(value: 0)
+        child.terminationHandler = { _ in exited.signal() }
         try child.run()
-        defer {
+        addTeardownBlock { [directory] in
             try? input.fileHandleForWriting.close()
-            child.waitUntilExit()
+            XCTAssertEqual(exited.wait(timeout: .now() + 2), .success)
+            try FileManager.default.removeItem(at: directory)
         }
+        func receive() throws -> Data {
+            let reader = output.fileHandleForReading
+            var ready = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            guard poll(&ready, 1, 2000) == 1 else { throw CocoaError(.fileReadUnknown) }
+            return reader.availableData
+        }
+        XCTAssertEqual(try receive(), Data("init\n".utf8))
         let pid = child.processIdentifier
-        var events = TraceEvents(members: [try reading(pid)])
-        events.snapshotDescriptors()
+        var initial = TraceEvents(members: [try reading(pid)])
+        initial.snapshotDescriptors()
         try input.fileHandleForWriting.write(contentsOf: Data("go\n".utf8))
-        XCTAssertEqual(output.fileHandleForReading.availableData, Data("ready\n".utf8))
+        XCTAssertEqual(try receive(), Data("ready\n".utf8))
         var tid: UInt64 = 0
         XCTAssertEqual(proc_pidinfo(pid, 28, 0, &tid, 8), 8)
-        func record(_ call: String, _ fd: Int, _ name: String) {
+        return (initial, tid, try XCTUnwrap(DevAttribution.workingDirectory(for: pid)))
+    }
+
+    func testRelativeOpensAfterSnapshotRequireTheCorrectDirectory() throws {
+        let (initial, tid, base) = try directorySample("exec 5>'中文 db' 6>'中文 db '")
+        func trial(_ call: String, _ fd: Int, _ name: String) -> TraceReport {
+            var events = initial
             events.consume(event(call, "F=\(fd)        (RWC__E_____X___)  \(name)", thread: tid))
             events.consume(event("pwrite", "F=\(fd)    B=0x4", thread: tid))
+            return events.report
         }
-        record("open", 5, "中文 db")
-        record("open", 6, "中文 db")
-        record("openat", 5, "[-2]/./中文 db")
-        record("openat", 6, "[7]/中文 db ")
-        record("open", 5, "other/中文 db")
-        record("openat", 5, "[8]/中文 db")
-        record("openat", 6, "[5]/中文 db ")
-        record("openat", 6, "中文 db ")
-        XCTAssertEqual(events.report.unattributed, 4)
+        for (fd, name) in [(5, "中文 db"), (6, "中文 db ")] {
+            for result in [trial("open", fd, "中文 db"), trial("openat", fd, "[-2]/./中文 db"),
+                           trial("openat", fd, "[7]/中文 db ")] {
+                XCTAssertEqual(result.rows.count, 1)
+                XCTAssertEqual(result.rows.values.first?.id.path, base + "/" + name)
+                XCTAssertEqual(result.rows.values.first?.write.bytes, 4)
+                XCTAssertEqual(result.unattributed, 0)
+            }
+        }
+        for result in [trial("open", 5, "other/中文 db"), trial("openat", 5, "[8]/中文 db"),
+                       trial("openat", 6, "[5]/中文 db "), trial("openat", 6, "中文 db ")] {
+            XCTAssertTrue(result.rows.isEmpty)
+            XCTAssertEqual(result.unattributed, 1)
+        }
+    }
+
+    func testQueuedRelativeOpensRequireDirectoryAndFileLifetimes() throws {
+        let (snapshot, tid, base) = try directorySample("""
+            exec 5>db && printf 1234 >&5 && exec 5>&- 7<&- &&
+            cd B && exec 7<. 5>db 6>' db' && printf 12345678 >&5
+            """)
+        let change = event("chdir", base, thread: tid)
+        let reopen = event("open", "F=7 (R______________)  \(base)", thread: tid)
+        for call in ["open", "openat"] {
+            var events = snapshot
+            let detail = "F=5 (RWC__E_____X___)  " + (call == "openat" ? "[7]/db" : "db")
+            events.consume(event(call, detail, thread: tid))
+            events.consume(event("pwrite", "F=5 B=0x4", thread: tid))
+            XCTAssertTrue(events.report.rows.isEmpty)
+            events.consume(event("close", "F=5", thread: tid))
+            if call == "openat" { events.consume(event("close", "F=7", thread: tid)) }
+            events.consume(call == "open" ? change : reopen)
+            events.consume(event(call, detail, thread: tid))
+            events.consume(event("pwrite", "F=5 B=0x8", thread: tid))
+            XCTAssertEqual(events.report.rows.values.first?.id.path, base + "/db")
+            XCTAssertEqual(events.report.rows.values.first?.write.bytes, 8)
+            XCTAssertEqual(events.report.unattributed, 1)
+        }
+
+        var events = snapshot
+        events.consume(change)
+        for name in ["db ", "db"] {
+            events.consume(event("open", "F=5 (RWC__E_____X___)  \(name)", thread: tid))
+            events.consume(event("pwrite", "F=5 B=0x8", thread: tid))
+            if name == "db " { events.consume(event("close", "F=5", thread: tid)) }
+        }
+        events.consume(event("open", "F=6 (RWC__E_____X___)   db", thread: tid))
+        events.consume(event("pwrite", "F=6 B=0x4", thread: tid))
         XCTAssertEqual(events.report.rows.count, 2)
-        let base = try XCTUnwrap(DevAttribution.workingDirectory(for: pid))
-        for name in ["中文 db", "中文 db "] {
-            let row = try XCTUnwrap(events.report.rows.values.first { $0.id.path == base + "/" + name })
-            XCTAssertEqual(row.write.bytes, 8)
-        }
+        XCTAssertEqual(events.report.rows.values.first { $0.id.path == base + "/db" }?.write.bytes, 8)
+        XCTAssertEqual(events.report.rows.values.first { $0.id.path == base + "/ db" }?.write.bytes, 4)
+        XCTAssertEqual(events.report.unattributed, 1)
     }
 
     func testUnavailableReplacedAndSpecialFilesAreUnattributed() throws {
@@ -265,6 +319,8 @@ final class FileTraceTests: XCTestCase {
         defer { child.terminate() }
         let pending = expectation(description: "pending")
         let launcher = Process()
+        let exited = expectation(description: "launcher exited")
+        launcher.terminationHandler = { _ in exited.fulfill() }
         launcher.executableURL = URL(fileURLWithPath: "/bin/sleep")
         launcher.arguments = ["10"]
         let worker = Task.detached {
@@ -278,7 +334,8 @@ final class FileTraceTests: XCTestCase {
         worker.cancel()
         let report = await worker.value
         XCTAssertEqual(report.status, .stopped)
-        launcher.waitUntilExit()
+        await fulfillment(of: [exited], timeout: 2)
+        guard !launcher.isRunning else { return XCTFail("授权替身仍在运行") }
         XCTAssertEqual(launcher.terminationReason, .uncaughtSignal)
         XCTAssertTrue(child.isRunning)
     }
@@ -318,7 +375,7 @@ final class FileTraceTests: XCTestCase {
             }
             await fulfillment(of: [ready], timeout: 2)
             if reason == .stopped { worker.cancel() }
-            if reason == .exited { child.terminate(); child.waitUntilExit() }
+            if reason == .exited { child.terminate() }
             let result = await worker.value
             XCTAssertEqual(result.status, reason)
             var byte: UInt8 = 0

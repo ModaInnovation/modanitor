@@ -189,33 +189,33 @@ struct TraceSession {
                 verify = now
             }
             if now >= verify {
-                guard alive else { events.report.status = .exited; return events.report }
+                guard alive else { events.status = .exited; return events.report }
                 verify = now + .milliseconds(100)
             }
             let count: Int
             if let bytes = remaining {
                 guard bytes > 0, now < finishBy else {
                     let complete = bytes == 0 && pending.isEmpty && Self.queuedBytes(peer) == 0
-                    events.report.status = complete ? .completed : .limited
+                    events.status = complete ? .completed : .limited
                     return events.report
                 }
                 count = recv(peer, &buffer, min(bytes, buffer.count), MSG_DONTWAIT)
-                guard count > 0 else { events.report.status = .limited; return events.report }
+                guard count > 0 else { events.status = .limited; return events.report }
                 remaining = bytes - count
             } else if now >= publish {
-                events.report.status = .running(Self.seconds - Int((now - start).components.seconds))
+                events.status = .running(Self.seconds - Int((now - start).components.seconds))
                 await update(events.report)
                 publish = now + .milliseconds(500)
                 continue
             } else {
-                guard let ready = try? readable(peer) else { events.report.status = .failed; return events.report }
+                guard let ready = try? readable(peer) else { events.status = .failed; return events.report }
                 if !ready { continue }
                 guard let received = cutoff.withLockUnchecked({ frozen -> Int? in
                     guard frozen == nil, ContinuousClock.now < deadline else { return nil }
                     return recv(peer, &buffer, buffer.count, MSG_DONTWAIT)
                 }) else { continue }
                 guard received > 0 else {
-                    events.report.status = pending.isEmpty && now < deadline - .milliseconds(250) ? .failed : .limited
+                    events.status = pending.isEmpty && now < deadline - .milliseconds(250) ? .failed : .limited
                     return events.report
                 }
                 count = received
@@ -226,18 +226,18 @@ struct TraceSession {
                     if Task.isCancelled { break }
                     guard ContinuousClock.now < finishBy, end - pending.startIndex <= 4096,
                           let line = String(data: pending[..<end], encoding: .utf8) else {
-                        events.report.status = .limited
+                        events.status = .limited
                         break
                     }
                     events.consume(line)
                     pending.removeSubrange(...end)
-                    if events.report.status == .limited { break }
+                    if events.status == .limited { break }
                 }
             }
-            if events.report.status == .limited { return events.report }
-            if pending.count > 4096 && !Task.isCancelled { events.report.status = .limited; return events.report }
+            if events.status == .limited { return events.report }
+            if pending.count > 4096 && !Task.isCancelled { events.status = .limited; return events.report }
         }
-        events.report.status = .stopped
+        events.status = .stopped
         return events.report
     }
 }
