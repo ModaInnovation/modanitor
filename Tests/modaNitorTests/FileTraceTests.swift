@@ -91,12 +91,47 @@ final class FileTraceTests: XCTestCase {
         XCTAssertEqual(events.report.status, .limited)
     }
 
-    private func directorySample(_ commands: String) throws -> (TraceEvents, UInt64, String) {
-        try FileManager.default.createDirectory(at: directory.appendingPathComponent("B"), withIntermediateDirectories: true)
+    func testReopenKeepsOnlyWritesVerifiedBeforeClose() throws {
+        let (path, fd) = try file("db")
+        let opened = event("open", "F=\(fd) (RW_____________)  \(path)")
+        var events = TraceEvents(members: [try reading(getpid())])
+        func closed() -> String {
+            var now = timeval(), local = tm()
+            gettimeofday(&now, nil)
+            localtime_r(&now.tv_sec, &local)
+            let stamp = String(format: "%02d:%02d:%02d.%06d", local.tm_hour, local.tm_min, local.tm_sec, now.tv_usec)
+            return event("close", "F=\(fd)").replacingOccurrences(of: "10:20:30.123456", with: stamp)
+        }
+        let queued = closed()
+        events.consume(opened)
+        for _ in 0..<160 { events.consume(event("pwrite", "F=\(fd) B=0x1000")) }
+        XCTAssertEqual(events.report.rows.values.first?.write.bytes, 655360)
+        let live = closed()
+        let next = open(path, O_RDWR)
+        XCTAssertGreaterThanOrEqual(next, 0)
+        XCTAssertEqual(dup2(next, fd), fd)
+        close(next)
+
+        let overlapping = live.replacingOccurrences(of: "0.000012 W", with: "30.000000 W")
+        for (end, retained) in [(live, 160), (queued, 0), (overlapping, 0)] {
+            var trace = events
+            trace.consume(end)
+            trace.consume(opened)
+            trace.consume(event("pwrite", "F=\(fd) B=0x8"))
+            let row = try XCTUnwrap(trace.report.rows.values.first)
+            XCTAssertEqual(row.write.calls, retained + 1)
+            XCTAssertEqual(row.write.bytes, UInt64(retained * 4096 + 8))
+            XCTAssertEqual(trace.report.unattributed, 160 - retained)
+        }
+    }
+
+    private func directorySample(_ commands: String, startInB: Bool = false) throws -> (TraceEvents, UInt64, String) {
+        let subdirectory = directory.appendingPathComponent("B")
+        try FileManager.default.createDirectory(at: subdirectory, withIntermediateDirectories: true)
         let child = Process(), input = Pipe(), output = Pipe()
         child.executableURL = URL(fileURLWithPath: "/bin/bash")
         child.environment = [:]
-        child.currentDirectoryURL = directory
+        child.currentDirectoryURL = startInB ? subdirectory : directory
         child.arguments = ["-c", "exec 7<. 8<.. && echo init && read go && \(commands) && echo ready && read stop"]
         child.standardInput = input
         child.standardOutput = output
@@ -123,6 +158,22 @@ final class FileTraceTests: XCTestCase {
         var tid: UInt64 = 0
         XCTAssertEqual(proc_pidinfo(pid, 28, 0, &tid, 8), 8)
         return (initial, tid, try XCTUnwrap(DevAttribution.workingDirectory(for: pid)))
+    }
+
+    func testParentAndTrailingSlashRequireTheKernelDirectory() throws {
+        let (initial, tid, base) = try directorySample("cd .. && exec 5>db", startInB: true)
+        for path in ["..", "../", base + "/", "../B/", "link/../.."] {
+            var events = initial
+            events.consume(event("chdir", path, thread: tid))
+            events.consume(event("open", "F=5 (RWC__E_____X___)  db", thread: tid))
+            events.consume(event("pwrite", "F=5 B=0x4", thread: tid))
+            if path == "../B/" || path == "link/../.." {
+                XCTAssertEqual(events.report.unattributed, 1, path)
+            } else {
+                XCTAssertEqual(events.report.rows.values.first?.id.path, base + "/db", path)
+                XCTAssertEqual(events.report.unattributed, 0, path)
+            }
+        }
     }
 
     func testRelativeOpensAfterSnapshotRequireTheCorrectDirectory() throws {

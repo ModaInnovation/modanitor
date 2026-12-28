@@ -144,12 +144,18 @@ private struct TraceVnode: Equatable {
                     input = input.dropFirst(2)
                 }
             }
+            // 只从内核给出的目录向上走，不能把可能经过符号链接的 sub/.. 折叠掉。
+            if directory, input.hasPrefix(".."), input.dropFirst(2).allSatisfy({ $0 == " " }),
+               path == (parent as NSString).deletingLastPathComponent { return true }
             if directory && input.first == "." && input.dropFirst().allSatisfy({ $0 == " " }) {
                 return parent == base.path ? self == base : path == parent
             }
             name = (parent == "/" ? "/" : parent + "/") + input
         }
-        return name.hasPrefix(path) && name.dropFirst(path.count).allSatisfy { $0 == " " }
+        guard name.hasPrefix(path) else { return false }
+        var padding = name.dropFirst(path.count)
+        if directory { padding = padding.drop(while: { $0 == "/" }) }
+        return padding.allSatisfy { $0 == " " }
     }
 }
 
@@ -170,6 +176,26 @@ struct TraceEvents {
         let node: TraceVnode
         var fromSnapshot = false
         var row: TraceRow?
+        private let checkedAt = Date()
+        private let checkedInstant = ContinuousClock.now
+
+        // 宽格式给出本地时分秒和调用耗时。只有关闭开始晚于内核身份核验，才能排除
+        // 核验时 FD 已被下一代复用。接收、分批或刷新时间都不能证明这一点。
+        func precedesClose(_ line: String, duration: String) -> Bool {
+            let time = line.prefix(15).split(separator: ":")
+            guard time.count == 3, let hour = Double(time[0]), let minute = Double(time[1]),
+                  let second = Double(time[2]), let elapsed = Double(duration),
+                  hour < 24, minute < 60, second < 60 else { return false }
+            let now = Date()
+            let sinceCheck = now.timeIntervalSince(checkedAt)
+            let drift = Duration.seconds(sinceCheck) - checkedInstant.duration(to: .now)
+            guard drift > .milliseconds(-1), drift < .milliseconds(1) else { return false }
+            let local = now.timeIntervalSince1970 + Double(TimeZone.current.secondsFromGMT(for: now))
+            let end = hour * 3600 + minute * 60 + second
+            // 跨午夜取最近一次同名时刻。未来时间、时钟跳变和微秒舍入边界保守略过。
+            let age = (local - end).truncatingRemainder(dividingBy: 86400)
+            return age + elapsed + 0.000002 < sinceCheck
+        }
     }
 
     let members: [ProcessReading]
@@ -198,7 +224,7 @@ struct TraceEvents {
     // 宽格式最后一个数字是线程 ID。进程名可含空格和点，不能按名称或最后一列的数字当 PID。
     // chdir 不带 F 字段，调用名后 34 列空格再接路径。
     private static let record = try! NSRegularExpression(pattern:
-        #"^(\d\d:\d\d:\d\d)\.\d{6} +(\w+)(?: +F=(\d+) +| {34})(.*) \d+\.\d{6} [ W] .*\.([0-9]+)$"#)
+        #"^(\d\d:\d\d:\d\d)\.\d{6} +(\w+)(?: +F=(\d+) +| {34})(.*) (\d+\.\d{6}) [ W] .*\.([0-9]+)$"#)
 
     // 标志位和分隔符共占 19 列。只跳过列内填充，保留路径的前导空格。
     private static func openedPath(_ detail: String) -> Substring? {
@@ -280,11 +306,11 @@ struct TraceEvents {
         directories[pid] = current
     }
 
-    private mutating func retire(_ key: TraceDescriptor, observedEnd: Bool) {
+    private mutating func retire(_ key: TraceDescriptor, observedEnd: Bool, confirmed: (Binding) -> Bool = { _ in false }) {
         guard let old = files.removeValue(forKey: key), let row = old.row else { return }
         // close 或替换已经发生，当前 FD 却仍指向同一对象，旧 open 可能看到的是新一代。
         // 两个文件名仅差尾空格时，宽格式甚至会完全相同。快照中的对象有独立的身份依据。
-        if observedEnd && !old.fromSnapshot && old.node == key.vnode() {
+        if observedEnd && !old.fromSnapshot && old.node == key.vnode() && !confirmed(old) {
             settled.unattributed += row.read.calls + row.write.calls
         } else {
             settled.merge(row)
@@ -297,7 +323,7 @@ struct TraceEvents {
         guard let match = Self.record.firstMatch(in: line, range: NSRange(location: 0, length: source.length)) else { return }
         func field(_ index: Int) -> String { source.substring(with: match.range(at: index)) }
         let call = field(2), detail = field(4)
-        guard !detail.hasPrefix("["), let tid = UInt64(field(5)) else { return }
+        guard !detail.hasPrefix("["), let tid = UInt64(field(6)) else { return }
         let fd = match.range(at: 3).location == NSNotFound ? nil : Int32(field(3))
         if call == "chdir" || call == "fchdir" {
             changeDirectory(thread: tid, fd: fd, path: call == "chdir" ? detail : nil)
@@ -323,7 +349,7 @@ struct TraceEvents {
         if opening || closing || copying {
             if copying && destination == fd { return }
             let target = TraceDescriptor(pid: member.pid, fd: destination)
-            retire(target, observedEnd: true)
+            retire(target, observedEnd: true) { closing && $0.precedesClose(line, duration: field(5)) }
             if opening, let node = openedNode(key, detail: detail, openAt: call.contains("openat")) {
                 files[key] = Binding(node: node)
             } else if copying, let node = files[key]?.node, node == target.vnode() {
