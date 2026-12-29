@@ -293,11 +293,12 @@ struct NetworkMap: Equatable, Sendable {
     var primaryLink: String?
     private var proxyPIDs: Set<pid_t> = []
     private var sites: [String: ProxySite] = [:]
+    private var probed = false
 
     subscript(id: String?) -> MapNode? { nodes.first { $0.id == id } }
 
-    /// 途中只有一个网关时没什么可看，收进网卡详情；有上级内网或探测到运营商时才展开整段路径。
-    var showsPath: Bool { self[Self.upstream] != nil || self[Self.carrier] != nil }
+    /// 途中只有一个网关时没什么可看，收进网卡详情；有上级内网或探测过外网时才展开整段路径。
+    var showsPath: Bool { probed || self[Self.upstream] != nil }
 
     /// 不在主线上的网络，画成从本机分出的支线。
     var branches: [MapNode] { nodes.filter { ($0.tier == .link || $0.tier == .virtual) && $0.id != primaryLink } }
@@ -399,6 +400,7 @@ struct NetworkMap: Equatable, Sendable {
         let proxyPIDs = topology.proxyPIDs
         self.proxyPIDs = proxyPIDs
         sites = topology.sites
+        probed = outside != nil
         let route = topology.defaultRoute
         func traffic(_ list: [NetworkConnection]) -> Traffic { list.reduce(Traffic()) { $0 + (rates[$1.key] ?? Traffic()) } }
         func count(_ list: [NetworkConnection]) -> String { tr("\(list.count) 条连接", list.count == 1 ? "1 connection" : "\(list.count) connections") }

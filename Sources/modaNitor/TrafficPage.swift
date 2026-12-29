@@ -357,7 +357,7 @@ struct ConnectionsView: View {
             }
             SearchField(text: $query, prompt: tr("搜索应用、站点、国家或端口", "Search apps, sites, countries or ports"))
         }
-        if !network.locatesSites, !network.unlocated.isEmpty { LocateSitesPrompt(network: network) }
+        LocateSitesPrompt(network: network)
         if network.connectionsUnavailable {
             ModaInlineBanner(tone: .warning, message: tr("暂时读不到连接，30 秒后自动重试。", "Connections are unavailable. Retrying in 30 seconds."))
         }
@@ -367,7 +367,7 @@ struct ConnectionsView: View {
             } else if rows.isEmpty {
                 Text(tr("现在没有连接。", "No connections right now.")).padding(.vertical, 12)
             } else {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     sortHeader(tr("应用", "App"), .app, $sort, width: nil, alignment: .leading)
                     sortHeader(tr("目标", "Destination"), .address, $sort, width: 146, alignment: .leading)
                     sortHeader(tr("端口", "Port"), .port, $sort, width: 42)
@@ -391,8 +391,8 @@ struct ConnectionsView: View {
         }
         // 主动换排序或筛选时，不再沿用悬停时固定的顺序。
         .onChange(of: sort) { _, _ in pinned = [] }
-        Text(tr("共 \(rows.count) 条连接，每 5 秒刷新，只显示、不保存。点一行查看协议、状态和累计流量。",
-                "\(rows.count) connections. Refreshes every 5 seconds and is never saved. Click a row for protocol, state and totals."))
+        Text(tr("共 \(rows.count) 条连接，每 5 秒刷新，连接明细只显示、不保存。点一行查看协议、状态和累计流量。",
+                "\(rows.count) connections. Refreshes every 5 seconds. Connection details are never saved. Click a row for protocol, state and totals."))
             .font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet).fixedSize(horizontal: false, vertical: true)
     }
 
@@ -408,7 +408,7 @@ struct ConnectionsView: View {
     @ViewBuilder private func row(_ row: ConnectionRow) -> some View {
         let open = expanded == row.id, item = row.connection
         Button { expanded = open ? nil : row.id } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 HStack(spacing: 5) {
                     DisclosureChevron(expanded: open)
                     AppIcon(id: row.app)

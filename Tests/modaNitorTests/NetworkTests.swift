@@ -64,6 +64,7 @@ final class NetworkTests: XCTestCase {
         var plain = topology
         plain.connections.removeAll { topology.zone(of: $0) == .upstream }
         XCTAssertFalse(NetworkMap(plain).showsPath)
+        XCTAssertTrue(NetworkMap(plain, outside: OutsideProbe(target: "1.1.1.1", hops: [], direct: nil, proxied: nil)).showsPath, "途中没有回应也要让人看到探测完成")
         XCTAssertTrue(NetworkMap(plain)["link.en0"]?.facts.contains { $0.value == "192.168.1.1" } == true)
         // 代理程序不算应用；同一应用的直连与代理连接分开。
         let apps = map.passengers(owners: [42: "/Applications/Browser.app"], names: [:], limit: 6) { _ in Traffic(down: 1, up: 0) }
@@ -303,6 +304,18 @@ final class NetworkTests: XCTestCase {
         XCTAssertEqual(calls.withLock { $0.last }, "bad.test")
         _ = await locator.locate(["a.test"], now: now + 2000)
         XCTAssertEqual(locator.countries, ["a.test": ["US", "JP"]])
+        // 整批查不通要报告出来，一分钟内不再空查，恢复后撤掉提示。
+        let down = OSAllocatedUnfairLock(initialState: (fails: true, calls: 0))
+        let blocked = SiteLocator { _ in down.withLock { $0.calls += 1; return $0.fails ? nil : [IPAddress("8.8.8.8")!] } }
+        let reported = await blocked.locate(["a.test", "b.test"], now: now)
+        XCTAssertTrue(reported)
+        XCTAssertTrue(blocked.failing)
+        _ = await blocked.locate(["a.test", "c.test"], now: now + 30)
+        XCTAssertEqual(down.withLock { $0.calls }, 2)
+        down.withLock { $0.fails = false }
+        _ = await blocked.locate(["a.test", "b.test"], now: now + 61)
+        XCTAssertFalse(blocked.failing)
+        XCTAssertEqual(blocked.countries.count, 2)
         XCTAssertEqual(SiteLocator.parse(Data(#"{"Answer":[{"type":5,"data":"x.test."},{"type":1,"data":"8.8.8.8"}]}"#.utf8)), [IPAddress("8.8.8.8")!])
         XCTAssertNil(SiteLocator.parse(Data("<html>".utf8)))
     }

@@ -67,7 +67,7 @@ private struct NetworkMapView: View {
                 }
                 .font(ModaTypography.caption)
                 .buttonStyle(ActionStyle(size: .small))
-                if !network.locatesSites, !network.unlocated.isEmpty { LocateSitesPrompt(network: network) }
+                LocateSitesPrompt(network: network)
                 if network.connectionsUnavailable {
                     ModaInlineBanner(tone: .warning, message: tr("暂时读不到连接，图中只有网卡和路由。", "Connections are unavailable. Only interfaces and routes are shown."))
                 }
@@ -633,14 +633,20 @@ struct SiteFlags: View {
     }
 }
 
-/// 开启前说明会发出什么。
+/// 开启前说明会发出什么；开启后查不通时说明原因。
 struct LocateSitesPrompt: View {
     @ObservedObject var network: NetworkMonitor
 
     var body: some View {
-        ModaInlineBanner(tone: .info, message: tr("经代理的域名要查询后才能显示国旗。查询经你的代理发给 Cloudflare DNS（1.1.1.1），只含域名。",
-                                                  "Flags for proxied sites need a DNS lookup. Host names are sent through your proxy to Cloudflare DNS (1.1.1.1)."),
+        if network.locatesSites {
+            if network.locator.failing {
+                ModaInlineBanner(tone: .warning, message: tr("连不上 Cloudflare DNS，部分代理站点暂时没有国旗。每分钟自动重试。", "Can’t reach Cloudflare DNS, so some proxied sites have no flag. Retrying every minute."))
+            }
+        } else if !network.unlocated.isEmpty {
+            ModaInlineBanner(tone: .info, message: tr("经代理的域名要查询后才能显示国旗。查询经你的代理发给 Cloudflare DNS（cloudflare-dns.com），只含域名。",
+                                                  "Flags for proxied sites need a DNS lookup. Host names are sent through your proxy to Cloudflare DNS (cloudflare-dns.com)."),
                          actionTitle: tr("显示国旗", "Show flags"), onAction: { network.locatesSites = true })
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 import Foundation
 
-/// 经代理的域名由代理那一端解析，本机不知道最终地址。这里经同一个系统代理向 1.1.1.1 加密查询，
+/// 经代理的域名由代理那一端解析，本机不知道最终地址。这里经同一个系统代理向 Cloudflare DNS 加密查询，
 /// 得到出口附近看到的结果。会把域名发给 Cloudflare，所以默认关闭，由用户开启。
 @MainActor
 final class SiteLocator {
@@ -10,26 +10,30 @@ final class SiteLocator {
     private(set) var countries: [String: [String]] = [:]
     private var expires: [String: Date] = [:]
     private var running = false
+    /// 整批都失败，多半是代理或网络连不上查询服务。
+    private(set) var failing = false
+    private var retryAt = Date.distantPast
     private let lookup: Lookup
 
     init(lookup: @escaping Lookup = SiteLocator.query) { self.lookup = lookup }
 
     /// 返回是否有新结果。每次最多查 24 个，其余留到下一轮，不集中占用网络。
     func locate(_ hosts: Set<String>, now: Date = Date()) async -> Bool {
-        guard !running else { return false }
+        guard !running, now >= retryAt else { return false }
         running = true
         defer { running = false }
         let due = hosts.filter { expires[$0].map { $0 < now } ?? true }.sorted().prefix(24)
         guard !due.isEmpty else { return false }
         if expires.count > 4000 { expires = [:]; countries = [:] }
         let lookup = lookup
-        var changed = false
+        var changed = false, failures = 0
         await withTaskGroup(of: (String, [String]?).self) { group in
             for host in due {
                 group.addTask { (host, await lookup(host).map { Self.codes($0) }) }
             }
             for await (host, codes) in group {
-                // 查到的半小时后再查，失败的五分钟后重试。
+                // 查到的半小时后再查，个别失败的五分钟后重试。
+                if codes == nil { failures += 1 }
                 expires[host] = now + (codes == nil ? 300 : 1800)
                 let added = (codes ?? []).filter { countries[host]?.contains($0) != true }
                 if !added.isEmpty {
@@ -38,7 +42,14 @@ final class SiteLocator {
                 }
             }
         }
-        return changed
+        // 全部失败时一分钟后整批重来，期间不再逐批空等。
+        let failed = failures == due.count
+        if failed {
+            due.forEach { expires[$0] = nil }
+            retryAt = now + 60
+        }
+        defer { failing = failed }
+        return changed || failed != failing
     }
 
     nonisolated static func codes(_ addresses: [IPAddress]) -> [String] {
@@ -61,7 +72,7 @@ final class SiteLocator {
     }()
 
     nonisolated static func query(_ host: String) async -> [IPAddress]? {
-        var parts = URLComponents(string: "https://1.1.1.1/dns-query")!
+        var parts = URLComponents(string: "https://cloudflare-dns.com/dns-query")!
         parts.queryItems = [URLQueryItem(name: "name", value: host), URLQueryItem(name: "type", value: "A")]
         var request = URLRequest(url: parts.url!)
         request.setValue("application/dns-json", forHTTPHeaderField: "Accept")
