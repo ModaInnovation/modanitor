@@ -98,6 +98,8 @@ struct PopoverView: View {
         .frame(width: 340, alignment: .leading)
         .frame(maxHeight: maxHeight, alignment: .top)
         .foregroundStyle(ModaTheme.ink)
+        // 系统的半透明底会透出后面的颜色，浅色模式下可能变成深灰，文字看不清。
+        .background(ModaTheme.canvas)
     }
 }
 
