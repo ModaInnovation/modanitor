@@ -34,7 +34,7 @@ struct SleepPage: View {
         }
         ModaSettingsSection(tr("提醒", "Alerts")) {
             ModaSettingRow(tr("有应用阻止休眠超过 1 小时，就通知我", "Notify me when an app prevents sleep for over an hour"),
-                           detail: tr("点过「这是我要的」的不会通知。", "Skips anything you marked as intended.")) {
+                           detail: tr("已设为「不再提醒」的应用除外。", "Excludes apps with muted sleep alerts.")) {
                 Toggle("", isOn: controller.notifications.binding(for: .sleep)).labelsHidden()
                     .accessibilityLabel(tr("阻止休眠通知", "Sleep alerts"))
             }

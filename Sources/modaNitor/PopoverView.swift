@@ -209,9 +209,9 @@ private struct FindingRow: View {
                     Button(tr("查看详情", "Details")) { actions.open(finding.target) }
                         .buttonStyle(ActionStyle(size: .small))
                     if finding.level != .bad {
-                        Button(tr("这是我要的", "This is intended")) { monitor.dismiss(finding.id) }
+                        Button(tr("不再提醒", "Mute alert")) { monitor.dismiss(finding.id) }
                             .buttonStyle(ActionStyle(size: .small))
-                            .help(tr("以后不再提醒这一项，可在「通用」里恢复。", "Stops reminding you about this. You can restore it in General."))
+                            .help(tr("只关闭这项提醒，可在「通用」中恢复。", "Mute just this alert. You can restore it in General."))
                     }
                 }
                 .padding(.top, 7)
