@@ -12,7 +12,7 @@ enum Page: String, CaseIterable, Hashable {
         case .usage: tr("占用", "Usage")
         case .history: tr("历史", "History")
         case .disk: tr("磁盘活动", "Disk activity")
-        case .network: tr("网络拓扑", "Network map")
+        case .network: tr("网络", "Network")
         case .sleep: tr("休眠", "Sleep")
         case .power: tr("供电", "Power")
         case .slowdowns: tr("卡顿记录", "Slowdowns")
@@ -27,7 +27,7 @@ enum Page: String, CaseIterable, Hashable {
         case .history: tr("查看每个应用和进程过去的占用，已经退出的也在。", "See past usage for every app and process, including ones that have quit.")
         case .disk: tr("应用逻辑写入包含重复覆盖。可切换到 SSD，对照整盘写入趋势。",
                        "Logical app writes include overwrites. Compare drive activity under SSD health.")
-        case .network: tr("每个应用的流量经过哪里、连到哪里。点节点查看详情。", "Where each app’s traffic goes and what it passes through. Click a node for details.")
+        case .network: tr("看每个应用用了多少流量、连到哪里、经过哪里。", "See how much each app transfers, where it connects and what it passes through.")
         case .sleep: tr("查看是谁不让 Mac 自动休眠。", "See what is stopping your Mac from sleeping on its own.")
         case .power: tr("查看充电器和电池现在和过去的情况。", "Check the charger and battery, now and over time.")
         case .slowdowns: tr("卡完再打开，也能查到当时谁占得最多。只存在这台 Mac 上。", "See what was using the most during a slowdown, even after it’s over. Stored on this Mac only.")
@@ -82,7 +82,7 @@ struct SettingsView: View {
             case .disk:
                 DiskPage(monitor: monitor, clock: monitor.historyClock, trace: trace,
                          notifications: controller.notifications, query: $controller.query, focus: $controller.writeFocus)
-            case .network: NetworkPage(monitor: monitor, network: controller.network)
+            case .network: NetworkPage(monitor: monitor, network: controller.network, query: $controller.query, tab: $controller.networkTab)
             case .sleep: SleepPage(controller: controller, monitor: monitor)
             case .power: PowerPage(monitor: monitor)
             case .slowdowns: SlowdownPage(monitor: monitor)

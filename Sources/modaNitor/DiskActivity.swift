@@ -137,8 +137,12 @@ struct DiskActivity {
     }
 
     mutating func record(_ interval: DiskInterval, restored: DiskBucket?) -> [DiskBucket] {
+        record(interval.bucket, measured: interval.measured, restored: restored)
+    }
+
+    mutating func record(_ bucket: DiskBucket, measured: Set<ProcessIdentity>, restored: DiskBucket?) -> [DiskBucket] {
         if let restored { today = restored }
-        var current = interval.bucket
+        var current = bucket
         let now = current.date
         let minute = Date(timeIntervalSince1970: floor(now.timeIntervalSince1970 / 60) * 60)
         var finished: [DiskBucket] = []
@@ -146,7 +150,7 @@ struct DiskActivity {
         if current.seconds > 0 {
             recent.removeAll { $0.date < now - HistoryRange.live.seconds }
             var point = current
-            point.measured = interval.measured
+            point.measured = measured
             recent.append(point)
             if now - current.seconds < minute {
                 let earlier = current.split(at: minute)

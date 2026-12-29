@@ -34,6 +34,45 @@ struct OutsideProbe: Equatable, Sendable {
     let proxied: PublicExit?
 }
 
+/// 代理转发的一条连接实际去了哪里。
+struct ProxySite: Equatable, Sendable {
+    let host: String
+    let port: Int?
+    let address: IPAddress?
+    /// 使用的代理线路。
+    let line: String
+    let rule: String
+
+    var isDirect: Bool { line == "DIRECT" }
+}
+
+/// 线路图右侧的一个目标。经代理的按主域名合并，直连的只有地址。
+struct NetworkSite: Identifiable, Equatable, Sendable {
+    enum Kind: Sendable { case named, address, unknown, others }
+
+    let id: String
+    let name: String
+    let kind: Kind
+    var connections: [NetworkConnection] = []
+    var traffic = Traffic()
+    /// 正在访问它的应用，流量多的在前。
+    var apps: [String] = []
+    var facts: [MapFact] = []
+
+    var node: MapNode {
+        MapNode(id: id, tier: .internet, symbol: "", title: name, detail: tr("\(connections.count) 条连接", connections.count == 1 ? "1 connection" : "\(connections.count) connections"),
+                connections: connections, traffic: traffic, facts: facts, factsTitle: facts.isEmpty ? nil : tr("域名与代理线路", "Hosts and proxy lines"))
+    }
+
+    /// ponytail: 只认常见的两段后缀（如 com.cn、co.uk），遇到合并过头的后缀再换成完整的公共后缀表。
+    static func mainDomain(_ host: String) -> String {
+        let parts = host.split(separator: ".")
+        guard IPAddress(host) == nil, parts.count > 2 else { return host }
+        let second = ["com", "co", "net", "org", "gov", "edu", "ac"].contains(parts[parts.count - 2]) && parts[parts.count - 1].count == 2
+        return parts.suffix(second ? 3 : 2).joined(separator: ".")
+    }
+}
+
 /// 系统自带命令的读取与解析。
 enum NetworkCommand {
     static func run(_ path: String, _ arguments: [String], timeout: Double) -> String? {
@@ -56,8 +95,49 @@ enum NetworkCommand {
         return String(decoding: data, as: UTF8.self)
     }
 
-    static func connections(links: [NetworkLink]) -> [NetworkConnection]? {
-        run("/usr/bin/nettop", NetworkReader.nettopArguments, timeout: 8).flatMap { NetworkReader.parseConnections($0, links: links) }
+    // MARK: - 代理的目标站点
+
+    /// 应用只连到本机代理，真实目标只有代理知道。mihomo 系的客户端在启动参数里给出只读查询用的本机套接字。
+    static func proxySites(_ pids: Set<pid_t>) -> [String: ProxySite] {
+        guard !pids.isEmpty, let output = run("/bin/ps", ["-ww", "-o", "args=", "-p", pids.map(String.init).joined(separator: ",")], timeout: 3) else { return [:] }
+        return output.split(separator: "\n").compactMap(controlSocket).filter(FileManager.default.isReadableFile).reduce(into: [:]) { result, socket in
+            guard let text = run("/usr/bin/curl", ["-s", "--max-time", "2", "--unix-socket", socket, "http://localhost/connections"], timeout: 4) else { return }
+            result.merge(parseSites(Data(text.utf8))) { first, _ in first }
+        }
+    }
+
+    static func controlSocket(_ arguments: Substring) -> String? {
+        guard let flag = arguments.range(of: "-ext-ctl-unix ") else { return nil }
+        let rest = arguments[flag.upperBound...]
+        return String(rest[..<(rest.range(of: " -")?.lowerBound ?? rest.endIndex)]).trimmingCharacters(in: .whitespaces)
+    }
+
+    /// 线路名常以国旗开头，界面里不显示表情符号。
+    private static func plain(_ line: String) -> String {
+        let text = String(String.UnicodeScalarView(line.unicodeScalars.filter { !$0.properties.isEmojiPresentation && $0.value != 0xFE0F })).trimmingCharacters(in: .whitespaces)
+        return text.isEmpty ? line : text
+    }
+
+    static func parseSites(_ data: Data) -> [String: ProxySite] {
+        struct Report: Decodable {
+            struct Item: Decodable {
+                struct Metadata: Decodable {
+                    let network, sourceIP, sourcePort: String
+                    let host, sniffHost, destinationIP, destinationPort: String?
+                }
+                let metadata: Metadata
+                let chains: [String]?
+                let rule: String?
+            }
+            let connections: [Item]?
+        }
+        return ((try? JSONDecoder().decode(Report.self, from: data))?.connections ?? []).reduce(into: [:]) { result, item in
+            let meta = item.metadata
+            guard let source = IPAddress(meta.sourceIP), let host = [meta.host, meta.sniffHost, meta.destinationIP].compactMap({ $0 }).first(where: { !$0.isEmpty }) else { return }
+            result["\(meta.network) \(source.text) \(meta.sourcePort)"] = ProxySite(
+                host: host, port: meta.destinationPort.flatMap(Int.init), address: meta.destinationIP.flatMap { IPAddress($0) },
+                line: plain(item.chains?.first ?? ""), rule: item.rule ?? "")
+        }
     }
 
     // MARK: - 容器
@@ -166,6 +246,7 @@ struct Passenger: Identifiable, Equatable, Sendable {
     var proxiedRate = Traffic()
 
     var total: Double { directRate.total + proxiedRate.total }
+    var nodeID: String { "app.\(id)" }
 
     mutating func merge(_ other: Self) {
         direct += other.direct
@@ -184,6 +265,7 @@ struct NetworkMap: Equatable, Sendable {
     /// 默认出口所在网卡的节点。
     var primaryLink: String?
     private var proxyPIDs: Set<pid_t> = []
+    private var sites: [String: ProxySite] = [:]
 
     subscript(id: String?) -> MapNode? { nodes.first { $0.id == id } }
 
@@ -218,6 +300,53 @@ struct NetworkMap: Equatable, Sendable {
         return ranked.prefix(limit - 1) + [others]
     }
 
+    /// 两个出口各自到达的站点，流量多的在前，超出的合并成一行。
+    func sites(owners: [pid_t: String], limit: Int, pinned: [String] = [], rate: (NetworkConnection) -> Traffic) -> (proxied: [NetworkSite], direct: [NetworkSite]) {
+        var found: [String: [String: NetworkSite]] = [Self.proxied: [:], Self.direct: [:]]
+        func add(_ item: NetworkConnection, _ exit: String, _ name: String, _ kind: NetworkSite.Kind) {
+            let id = "site.\(exit).\(name)"
+            found[exit]?[id, default: NetworkSite(id: id, name: name, kind: kind)].connections.append(item)
+        }
+        for item in self[Self.proxy]?.connections ?? [] {
+            if let site = sites[item.source] {
+                let name = NetworkSite.mainDomain(site.host)
+                add(item, site.isDirect ? Self.direct : Self.proxied, name, IPAddress(name) == nil ? .named : .address)
+            } else {
+                add(item, Self.proxied, tr("未识别的站点", "Unidentified sites"), .unknown)
+            }
+        }
+        for item in self[Self.direct]?.connections ?? [] where !proxyPIDs.contains(item.pid) {
+            add(item, Self.direct, item.remote.address?.text ?? "*", .address)
+        }
+        let order = Dictionary(uniqueKeysWithValues: pinned.enumerated().map { ($1, $0) })
+        func ranked(_ exit: String) -> [NetworkSite] {
+            (found[exit] ?? [:]).values.map { site in
+                var site = site
+                site.traffic = site.connections.reduce(Traffic()) { $0 + rate($1) }
+                site.apps = Dictionary(grouping: site.connections) { owners[$0.pid] ?? $0.process }
+                    .map { (id: $0.key, total: $0.value.reduce(0) { $0 + rate($1).total }) }
+                    .sorted { ($0.total, $1.id) > ($1.total, $0.id) }.map(\.id)
+                let hosts = Dictionary(site.connections.compactMap { item in sites[item.source].map { ($0.host, $0.line) } }, uniquingKeysWith: { first, _ in first })
+                site.facts = hosts.sorted { $0.key < $1.key }.map { MapFact(title: $0.key, value: $0.value == "DIRECT" ? tr("规则直连", "Direct by rule") : $0.value) }
+                return site
+            }.sorted { a, b in
+                let left = order[a.id] ?? .max, right = order[b.id] ?? .max
+                if left != right { return left < right }
+                return a.traffic.total != b.traffic.total ? a.traffic.total > b.traffic.total : (a.connections.count, b.id) > (b.connections.count, a.id)
+            }
+        }
+        func capped(_ list: [NetworkSite], _ exit: String, _ limit: Int) -> [NetworkSite] {
+            guard list.count > limit else { return list }
+            let rest = list.dropFirst(limit - 1)
+            var others = NetworkSite(id: "site.\(exit).others", name: tr("其他 \(rest.count) 个", "\(rest.count) others"), kind: .others)
+            others.connections = rest.flatMap(\.connections)
+            others.traffic = rest.reduce(Traffic()) { $0 + $1.traffic }
+            return list.prefix(limit - 1) + [others]
+        }
+        let proxied = ranked(Self.proxied), direct = ranked(Self.direct), half = limit / 2
+        return (capped(proxied, Self.proxied, max(half, limit - direct.count)), capped(direct, Self.direct, max(limit - half, limit - proxied.count)))
+    }
+
     func nodes(in tier: MapNode.Tier) -> [MapNode] { nodes.filter { $0.tier == tier } }
 
     init() {}
@@ -228,6 +357,7 @@ struct NetworkMap: Equatable, Sendable {
                                by: \.zone).mapValues { $0.map(\.item) }
         let proxyPIDs = topology.proxyPIDs
         self.proxyPIDs = proxyPIDs
+        sites = topology.sites
         let route = topology.defaultRoute
         func traffic(_ list: [NetworkConnection]) -> Traffic { list.reduce(Traffic()) { $0 + (rates[$1.key] ?? Traffic()) } }
         func count(_ list: [NetworkConnection]) -> String { tr("\(list.count) 条连接", list.count == 1 ? "1 connection" : "\(list.count) connections") }
@@ -240,7 +370,12 @@ struct NetworkMap: Equatable, Sendable {
 
         // 外网
         let internet = zones[.internet] ?? [], hasProxy = !topology.proxies.isEmpty
-        let direct = internet.filter { !proxyPIDs.contains($0.pid) }, viaProxy = internet.filter { proxyPIDs.contains($0.pid) }
+        // 代理按规则直接放行的连接，出口仍是本地网络。
+        let released = Set(topology.sites.values.filter(\.isDirect).compactMap { site in site.address.map { "\($0.text) \(site.port ?? 0)" } })
+        func isDirect(_ item: NetworkConnection) -> Bool {
+            !proxyPIDs.contains(item.pid) || released.contains("\(item.remote.address?.text ?? "") \(item.remote.port ?? 0)")
+        }
+        let direct = internet.filter(isDirect), viaProxy = internet.filter { !isDirect($0) }
         add(Self.direct, .internet, "globe", tr("直连", "Direct"), exitText(outside?.direct) ?? count(direct), direct,
             facts: exitText(outside?.direct).map { [MapFact(title: tr("出口 IP", "Public IP"), value: $0)] } ?? [])
         if hasProxy {
@@ -353,10 +488,13 @@ extension NetworkConnection {
         let remote: Endpoint
     }
 
+    /// 与代理记录对应用的来源地址。
+    var source: String { "\(transport) \(local.address?.text ?? "") \(local.port ?? 0)" }
+
     var key: Key { Key(pid: pid, transport: transport, local: local, remote: remote) }
 }
 
-/// 只在网络页打开时读取，不在后台常驻。
+/// 流量在后台持续累计；路由、容器和线路图只在网络页打开时读取。
 @MainActor
 final class NetworkMonitor: ObservableObject {
     @Published private(set) var map: NetworkMap?
@@ -364,11 +502,17 @@ final class NetworkMonitor: ObservableObject {
     @Published private(set) var outside: OutsideProbe?
     @Published private(set) var probing = false
     private(set) var topology = NetworkTopology()
+    /// 联网进程各属于哪个应用。占用快照在后台不含系统进程，也赶不上刚启动的进程，所以这里补全。
+    private(set) var owners: [pid_t: String] = [:]
+    /// 提供进程归属，并保存累计的流量。
+    weak var monitor: Monitor?
     private var rates: [NetworkConnection.Key: Traffic] = [:]
     private var linkRates: [String: Traffic] = [:]
     private var containers: [ContainerNetwork] = []
-    private var sampledAt: UInt64?
-    private var refreshing = false
+    private var last: (reading: NetworkReading, session: Int, uptime: UInt64, date: Date)?
+    private var viewers = 0
+    private var stream: NettopStream?
+    private var closed: ClosedConnections?
     private var localeObserver: NSObjectProtocol?
 
     init() {
@@ -378,26 +522,103 @@ final class NetworkMonitor: ObservableObject {
         }
     }
 
-    deinit { localeObserver.map(NotificationCenter.default.removeObserver) }
+    deinit {
+        localeObserver.map(NotificationCenter.default.removeObserver)
+        stream?.stop()
+    }
 
-    func refresh() async {
-        guard !refreshing else { return }
-        refreshing = true
-        defer { refreshing = false }
-        let (next, containers, readable, now) = await Task.detached(priority: .utility) {
-            let links = NetworkReader.links(), connections = NetworkCommand.connections(links: links)
-            let topology = NetworkTopology(links: links, routes: NetworkReader.routes(), dns: NetworkReader.dns(),
-                                           proxies: NetworkReader.proxies(), connections: connections ?? [])
-            return (topology, NetworkCommand.containerNetworks(), connections != nil, DispatchTime.now().uptimeNanoseconds)
+    func start() {
+        guard stream == nil else { return }
+        let stream = NettopStream()
+        self.stream = stream
+        closed = ClosedConnections()
+        Task { [weak self] in
+            for await block in stream.blocks { await self?.apply(block) }
+        }
+    }
+
+    func stop() {
+        stream?.stop()
+        stream = nil
+        closed = nil
+    }
+
+    /// 网络页打开期间一直等待，关闭时由任务取消结束。
+    func watch() async {
+        viewers += 1
+        defer { viewers -= 1 }
+        let proxies = topology.proxyPIDs
+        let (routes, dns, containers, sites) = await Task.detached(priority: .userInitiated) {
+            (NetworkReader.routes(), NetworkReader.dns(), NetworkCommand.containerNetworks(), NetworkCommand.proxySites(proxies))
         }.value
-        // 隔太久的两次读数算出的是平均值，不当成当前速率。
-        let elapsed = sampledAt.map { Double(now - $0) / 1e9 }.flatMap { $0 > 0 && $0 < 30 ? $0 : nil }
-        (rates, linkRates) = Self.rates(from: topology, to: next, elapsed: elapsed)
+        topology.sites = sites
+        topology.routes = routes
+        topology.dns = dns
+        self.containers = containers
+        if last != nil { rebuild() }
+        while !Task.isCancelled { try? await Task.sleep(for: .seconds(3600)) }
+    }
+
+    func apply(_ block: NettopStream.Block) async {
+        let watched = viewers > 0, old = topology, snapshot = monitor?.snapshot, held = containers, known = owners, before = last?.reading
+        // 睡眠或隔太久的两次读数算不出当前速率，重新建立基线。
+        let previous = last.flatMap { last -> (reading: NetworkReading, session: Int, elapsed: Double)? in
+            let elapsed = Double(block.uptime - last.uptime) / 1e9
+            guard elapsed > 0, elapsed <= 30, abs(block.date.timeIntervalSince(last.date) - elapsed) <= 2 else { return nil }
+            return (last.reading, last.session, elapsed)
+        }
+        let finished = closed?.take() ?? []
+        let (next, reading, containers, owners, bucket) = await Task.detached(priority: .utility) {
+            let links = NetworkReader.links()
+            let reading = block.text.flatMap { NetworkReader.parse($0, links: links) }
+            var next = NetworkTopology(links: links, routes: watched ? NetworkReader.routes() : old.routes, dns: watched ? NetworkReader.dns() : old.dns,
+                                       proxies: NetworkReader.proxies(), connections: reading?.connections ?? [])
+            if watched {
+                // 刚断开的连接代理那边已经查不到，沿用上一次的结果。
+                let alive = Set(next.connections.map(\.source))
+                next.sites = NetworkCommand.proxySites(next.proxyPIDs).merging(old.sites.filter { alive.contains($0.key) }) { new, _ in new }
+            }
+            let owners = (reading?.processes ?? [:]).reduce(into: [pid_t: String]()) { result, item in
+                let (pid, counter) = item
+                // 进程退出后仍沿用它在运行时的归属。
+                result[pid] = snapshot?.ownerByPID[pid] ?? (before?.processes[pid]?.name == counter.name ? known[pid] : nil) ?? Self.owner(pid) ?? counter.name
+            }
+            var bucket: DiskBucket?
+            if let previous, let reading {
+                bucket = DiskBucket(date: block.date, seconds: previous.elapsed, bytes: Self.usage(
+                    from: previous.session == block.session ? previous.reading : nil, to: reading, finished: finished, links: (old.links, links), topology: next, owners: owners))
+            }
+            return (next, reading, watched ? NetworkCommand.containerNetworks() : held, owners, bucket)
+        }.value
+        (rates, linkRates) = Self.rates(from: old, to: next, elapsed: previous?.elapsed)
         topology = next
         self.containers = containers
-        connectionsUnavailable = !readable
-        sampledAt = now
-        rebuild()
+        self.owners = owners
+        last = reading.map { ($0, block.session, block.uptime, block.date) }
+        if connectionsUnavailable != (reading == nil) { connectionsUnavailable = reading == nil }
+        if let bucket { await monitor?.recordTraffic(bucket) }
+        if viewers > 0 { rebuild() }
+    }
+
+    /// 与占用页一致：归到负责进程最外层的应用。
+    private nonisolated static func owner(_ pid: pid_t) -> String? {
+        (Sampler.executablePath(Sampler.responsible(pid)) ?? Sampler.executablePath(pid)).map { Usage.outermostBundle($0) ?? $0 }
+    }
+
+    nonisolated static func usage(from old: NetworkReading?, to new: NetworkReading, finished: [NetworkConnection] = [], links: (old: [NetworkLink], new: [NetworkLink]),
+                                  topology: NetworkTopology, owners: [pid_t: String]) -> [DiskProcess: DiskBytes] {
+        var result: [DiskProcess: DiskBytes] = [:]
+        let machine = TrafficMeter.machineBytes(from: links.old, to: links.new)
+        if machine != DiskBytes() { result[TrafficMeter.machine] = machine }
+        guard let old else { return result }
+        for (pid, bytes) in TrafficMeter.bytes(from: old, to: new, finished: finished, isLocal: { topology.zone(of: $0) == .local }) {
+            guard var name = new.processes[pid]?.name else { continue }
+            // nettop 只给前 15 个字符。
+            if name.count >= 15, let path = Sampler.executablePath(pid) { name = Usage.processName(path) }
+            let key = DiskProcess(app: owners[pid] ?? name, name: name, identity: TrafficMeter.identity)
+            result[key] = (result[key] ?? DiskBytes()) + bytes
+        }
+        return result
     }
 
     nonisolated static func rates(from old: NetworkTopology, to new: NetworkTopology, elapsed: Double?)

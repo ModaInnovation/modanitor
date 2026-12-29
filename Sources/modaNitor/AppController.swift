@@ -63,6 +63,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     @Published var writeFocus: WriteTarget?
     private(set) var diskOpenID = UUID()
     let network = NetworkMonitor()
+    @Published var networkTab = NetworkTab.traffic
     @Published var page: Page = .usage {
         didSet {
             if page != .disk {
@@ -81,7 +82,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
             refresh()
         }
     }
-    /// 占用、历史和磁盘活动共用搜索词，切换页面后接着用。
+    /// 占用、历史、磁盘活动和网络共用搜索词，切换页面后接着用。
     @Published var query = "" {
         didSet {
             if query != oldValue, writeFocus != nil { writeFocus = nil }
@@ -101,6 +102,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         self.notifications = notifications ?? Notifications(defaults: defaults)
         self.showMenuBarReadout = defaults.bool(forKey: MenuBarReadout.defaultsKey)
         super.init()
+        network.monitor = monitor
         monitor.onDiskInterval = { [weak self] interval, snapshot in
             self?.notifications.updateWrites(interval, in: snapshot)
         }
@@ -133,6 +135,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         monitor.onUpdate = { [weak self] in self?.refresh() }
         monitor.onSaveFailure = { DiagnosticCenter.shared.recordError($0, category: "log", event: "save_failed") }
         monitor.start()
+        network.start()
         refresh()
         NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: ModaLocale.changedNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(buildMainMenu), name: ModaLocale.changedNotification, object: nil)
@@ -140,6 +143,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }
+        network.stop()
         fileTrace.target = nil
         let trace = fileTrace.task
         let history = monitor.stop()
@@ -160,6 +164,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     func applicationWillTerminate(_ notification: Notification) {
         fileTrace.target = nil
         terminating = true
+        network.stop()
         _ = monitor.stop()
     }
 

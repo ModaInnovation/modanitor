@@ -26,7 +26,7 @@ final class NetworkTests: XCTestCase {
             NetworkLink(name: "utun4", kind: .tunnel, title: "utun4", running: true, networks: [network("fe80::1", 64)]),
             NetworkLink(name: "bridge100", kind: .virtual, title: "bridge100", running: true, networks: [network("192.168.64.1", 24)]),
         ]
-        let connections = try XCTUnwrap(NetworkReader.parseConnections(output, links: links))
+        let connections = try XCTUnwrap(NetworkReader.parse(output, links: links)?.connections)
         XCTAssertEqual(connections.count, 10)
         XCTAssertEqual([3, 4, 5].map { connections[$0].link }, ["en0", "utun4", "bridge100"])
         XCTAssertEqual(connections[0].process, "Browser, Beta")
@@ -49,7 +49,7 @@ final class NetworkTests: XCTestCase {
             links: links,
             routes: [NetworkRoute(destination: network("0.0.0.0", 0), gateway: IPAddress("192.168.1.1"), link: "en0", scoped: false)],
             proxies: [SystemProxy(kind: "HTTP", host: "127.0.0.1", port: 7890)],
-            connections: try XCTUnwrap(NetworkReader.parseConnections(output + "\ntcp4 192.168.1.20:50009<->198.51.100.4:443,Established,5,5,", links: links)))
+            connections: try XCTUnwrap(NetworkReader.parse(output + "\ntcp4 192.168.1.20:50009<->198.51.100.4:443,Established,5,5,", links: links)?.connections))
         let map = NetworkMap(topology)
         XCTAssertEqual(map.nodes.first { $0.id == NetworkMap.direct }?.connections.map(\.pid), [42])
         XCTAssertEqual(map.nodes.first { $0.id == NetworkMap.proxied }?.connections.map(\.pid), [77])
@@ -74,9 +74,9 @@ final class NetworkTests: XCTestCase {
     }
 
     func testRatesUseCounterDeltasAndIgnoreResets() throws {
-        let old = NetworkTopology(connections: try XCTUnwrap(NetworkReader.parseConnections(output)))
+        let old = NetworkTopology(connections: try XCTUnwrap(NetworkReader.parse(output)?.connections))
         let text = output.replacingOccurrences(of: "Established,40,4", with: "Established,140,24").replacingOccurrences(of: "Established,20,2", with: "Established,0,2")
-        let new = NetworkTopology(connections: try XCTUnwrap(NetworkReader.parseConnections(text)))
+        let new = NetworkTopology(connections: try XCTUnwrap(NetworkReader.parse(text)?.connections))
         let rates = NetworkMonitor.rates(from: old, to: new, elapsed: 2).0
         XCTAssertEqual(rates[new.connections[3].key], Traffic(down: 50, up: 10))
         XCTAssertEqual(rates[new.connections[1].key], Traffic())
@@ -94,9 +94,167 @@ final class NetworkTests: XCTestCase {
                        [ContainerNetwork(name: "app", subnets: ["172.18.0.0/16"], containers: ["db"])])
     }
 
+    func testClosedConnectionsStayCountedAndLocalTrafficIsLeftOut() throws {
+        let links = [NetworkLink(name: "en0", kind: .wifi, title: "Wi-Fi", running: true, networks: [network("192.168.1.20", 24)], received: 1000, sent: 100)]
+        func reading(_ body: String) throws -> NetworkReading { try XCTUnwrap(NetworkReader.parse(",state,bytes_in,bytes_out,\n" + body, links: links)) }
+        let local = "tcp4 127.0.0.1:50006<->127.0.0.1:5432,Established", out = "tcp4 192.168.1.20:50004<->203.0.113.7:443,Established"
+        let old = try reading("App.42,,100,10,\n\(local),60,6,\n\(out),40,4,\nGone.7,,50,5,")
+        // 外网连接多收 200 后断开，本机连接多收 1000；期间新起的进程已经退出，只剩合计。
+        let new = try reading("App.42,,1300,30,\n\(local),1060,6,\nGone.7,,50,5,\ncurl.99,,500,20,")
+        let isLocal = { NetworkTopology(links: links).zone(of: $0) == .local }
+        XCTAssertEqual(TrafficMeter.bytes(from: old, to: new, isLocal: isLocal), [42: DiskBytes(read: 200, written: 20), 99: DiskBytes(read: 500, written: 20)])
+        var later = links
+        later[0].received = 3000
+        later[0].sent = 150
+        XCTAssertEqual(TrafficMeter.machineBytes(from: links, to: later + [NetworkLink(name: "utun4", kind: .tunnel, title: "", running: true, received: 9, sent: 9)]),
+                       DiskBytes(read: 2000, written: 50))
+        // 换了一次 nettop 后进程合计从头算起，这一轮只记整机。
+        let topology = NetworkTopology(links: later, connections: new.connections)
+        XCTAssertEqual(NetworkMonitor.usage(from: nil, to: new, links: (links, later), topology: topology, owners: [:]), [TrafficMeter.machine: DiskBytes(read: 2000, written: 50)])
+    }
+
+    @MainActor func testTrafficIsSavedRestoredAndCleared() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("history.sqlite"), start = Calendar.current.startOfDay(for: Date()) + 36_000
+        func make() -> Monitor { Monitor(defaults: UserDefaults(suiteName: "modaNitorTests.traffic")!, logURL: folder.appendingPathComponent("log.json"), historyURL: url) }
+        let app = DiskProcess(app: "/Applications/Browser.app", name: "Browser", identity: TrafficMeter.identity)
+        func bucket(_ time: Double) -> DiskBucket {
+            DiskBucket(date: start + time, seconds: 5, bytes: [app: DiskBytes(read: 500, written: 50), TrafficMeter.machine: DiskBytes(read: 600, written: 60)])
+        }
+        let first = make()
+        for time in [10.0, 15, 70] { await first.recordTraffic(bucket(time)) }
+        await first.stop()?.value
+        let second = make()
+        await second.recordTraffic(bucket(80))
+        XCTAssertEqual(second.traffic.today.bytes[app], DiskBytes(read: 2000, written: 200))
+        let live = DiskReport(total: second.traffic.today, buckets: second.traffic.recent, end: start + 80)
+        let rows = TrafficView.ranked(live, measured: second.traffic.measured, names: [:], query: "", sort: nil)
+        XCTAssertEqual(rows.map(\.name), ["Browser"], "整机总量不能混进应用列表")
+        XCTAssertEqual(rows[0].amounts.rate, DiskBytes(read: 100, written: 10))
+        let saved = await second.diskReport(since: start, until: start + 120, step: 1, table: .net)
+        XCTAssertEqual(saved.buckets.map(\.seconds), [10, 5])
+        XCTAssertEqual(saved.total.bytes[TrafficMeter.machine]?.read, 1800)
+        // 整机曲线不能因为它不属于任何应用而画成空的。
+        XCTAssertEqual(DiskChart(report: live, range: .live, app: TrafficView.machine, process: nil, network: true).series.last?.rate, DiskBytes(read: 120, written: 12))
+        let disk = await second.diskReport(since: start, until: start + 120, step: 1)
+        XCTAssertTrue(disk.buckets.isEmpty, "网络流量不能写进磁盘活动")
+        await second.clearHistory()
+        XCTAssertTrue(second.traffic.today.bytes.isEmpty)
+        let cleared = await second.diskReport(since: start, until: start + 120, step: 1, table: .net)
+        XCTAssertTrue(cleared.buckets.isEmpty)
+    }
+
+    func testConnectionRowsSearchSortAndKeepOrderWhilePinned() throws {
+        let connections = try XCTUnwrap(NetworkReader.parse(output)?.connections)
+        let topology = NetworkTopology(proxies: [SystemProxy(kind: "HTTP", host: "127.0.0.1", port: 7890)], connections: connections)
+        let rows = ConnectionRow.all(in: topology, owners: [42: "/Applications/Browser.app"], names: [:]) { Traffic(down: Double($0.received), up: 0) }
+        XCTAssertEqual(rows.count, 8, "监听端口和没有对端的不列")
+        XCTAssertEqual(rows.filter { $0.matches("203.0.113.7:443") }.map(\.address), ["203.0.113.7"])
+        XCTAssertEqual(rows.filter { $0.matches("5432") }.count, 1)
+        XCTAssertEqual(rows.filter { $0.matches("browser") }.count, 8)
+        XCTAssertEqual(ConnectionRow.sorted(rows, by: nil).first?.connection.received, 80)
+        XCTAssertEqual(ConnectionRow.sorted(rows, by: ColumnSort(column: .port, ascending: true)).first?.connection.remote.port, 22)
+        XCTAssertEqual(ConnectionRow.sorted(rows, by: nil, pinned: [rows[2].id, rows[0].id]).prefix(2).map(\.id), [rows[2].id, rows[0].id])
+        let first = ColumnSort<ConnectionRow.Column>.next(nil, clicking: .down), second = ColumnSort.next(first, clicking: .down)
+        XCTAssertEqual([first?.ascending, second?.ascending], [false, true])
+        XCTAssertNil(ColumnSort.next(second, clicking: .down))
+    }
+
+    /// 真实启动一次：每轮输出都要完整可读，停止后不能留下 nettop。
+    func testStreamDeliversWholeBlocksAndStopsCleanly() async throws {
+        let stream = NettopStream()
+        var readings: [NetworkReading] = []
+        for await block in stream.blocks {
+            readings.append(try XCTUnwrap(NetworkReader.parse(try XCTUnwrap(block.text))))
+            if readings.count == 2 { break }
+        }
+        XCTAssertFalse(readings[1].processes.isEmpty)
+        stream.stop()
+        try await Task.sleep(for: .seconds(1))
+        let left = try XCTUnwrap(NetworkCommand.run("/bin/ps", ["-axo", "ppid=,args="], timeout: 5))
+            .split(separator: "\n").filter { $0.contains("/usr/bin/nettop") && $0.split(separator: " ").first.map(String.init) == String(getpid()) }
+        XCTAssertTrue(left.isEmpty)
+    }
+
+    /// 同一进程有几条地址相同的 UDP 记录时，不能把它们的差额当成流量。
+    func testIdenticalSocketsAreMergedSoIdleAppsStayAtZero() throws {
+        let body = ",state,bytes_in,bytes_out,\nmDNSResponder.7,,1100,110,\nudp4 *:5353<->*:*,,100,10,\nudp4 *:5353<->*:*,,1000,100,"
+        let old = try XCTUnwrap(NetworkReader.parse(body))
+        XCTAssertEqual(old.connections.map(\.received), [1100])
+        XCTAssertTrue(TrafficMeter.bytes(from: old, to: old) { _ in false }.isEmpty)
+        let new = try XCTUnwrap(NetworkReader.parse(body.replacingOccurrences(of: ",,1100,110,", with: ",,1130,110,").replacingOccurrences(of: ",,1000,100,", with: ",,1030,100,")))
+        XCTAssertEqual(TrafficMeter.bytes(from: old, to: new) { _ in false }, [7: DiskBytes(read: 30, written: 0)])
+    }
+
+    func testClosedConnectionsUseTheirFinalCounts() throws {
+        func reading(_ body: String) throws -> NetworkReading { try XCTUnwrap(NetworkReader.parse(",state,bytes_in,bytes_out,\n" + body)) }
+        let out = "tcp4 192.168.1.20:50004<->203.0.113.7:443,Established"
+        let old = try reading("App.42,,40,4,\n\(out),40,4,"), new = try reading("App.42,,9240,204,")
+        // 已知的外网连接断开前又收了 200，另有一条本机短连接收了 9000。按条数估算会错算成全部或一半。
+        let finished = try reading("App.42,,0,0,\n\(out),240,104,\ntcp4 127.0.0.1:50009<->127.0.0.1:5432,Closed,9000,100,").connections
+        let isLocal = { NetworkTopology().zone(of: $0) == .local }
+        XCTAssertEqual(TrafficMeter.bytes(from: old, to: new, finished: finished, isLocal: isLocal), [42: DiskBytes(read: 200, written: 100)])
+    }
+
+    /// 真实建立一条转瞬即逝的本机连接，确认系统接口仍给出地址和字节数。
+    func testSystemReportsShortLivedConnections() async throws {
+        let closed = try XCTUnwrap(ClosedConnections())
+        try await Task.sleep(for: .seconds(1))
+        let server = Process(), port = Int.random(in: 20_000...40_000)
+        server.executableURL = URL(fileURLWithPath: "/usr/bin/nc")
+        server.arguments = ["-l", "127.0.0.1", String(port)]
+        server.standardInput = FileHandle.nullDevice
+        server.standardOutput = FileHandle.nullDevice
+        try server.run()
+        defer { server.terminate() }
+        try await Task.sleep(for: .milliseconds(300))
+        _ = NetworkCommand.run("/usr/bin/curl", ["-s", "--noproxy", "*", "--max-time", "1", "http://127.0.0.1:\(port)/"], timeout: 3)
+        try await Task.sleep(for: .seconds(1))
+        let item = try XCTUnwrap(closed.take().first { $0.remote.port == port })
+        XCTAssertEqual(item.remote.address, IPAddress("127.0.0.1"))
+        XCTAssertEqual(item.transport, "tcp")
+        XCTAssertGreaterThan(item.sent, 0)
+    }
+
+    func testProxyReportNamesSitesAndSplitsExits() throws {
+        XCTAssertEqual(NetworkCommand.controlSocket("/a b/mihomo -d /x -ext-ctl-unix /var/run/a b/m.sock -f /y"), "/var/run/a b/m.sock")
+        XCTAssertNil(NetworkCommand.controlSocket("/usr/bin/other -d /x"))
+        func item(_ port: Int, _ host: String, _ address: String, _ line: String) -> String {
+            #"{"metadata":{"network":"tcp","sourceIP":"127.0.0.1","sourcePort":"\#(port)","host":"\#(host)","destinationIP":"\#(address)","destinationPort":"443"},"chains":["\#(line)","组"],"rule":"Match"}"#
+        }
+        let report = #"{"connections":["# + [item(50001, "api.example.com", "", "\u{1F1FA}\u{1F1F8} 节点 2"), item(50002, "www.example.com", "", "节点"), item(50003, "cdn.site.com.cn", "203.0.113.9", "DIRECT")].joined(separator: ",") + "]}"
+        let text = """
+        ,state,bytes_in,bytes_out,
+        App.42,,0,0,
+        tcp4 127.0.0.1:50001<->127.0.0.1:7890,Established,1,0,
+        tcp4 127.0.0.1:50002<->127.0.0.1:7890,Established,1,0,
+        tcp4 127.0.0.1:50003<->127.0.0.1:7890,Established,1,0,
+        tcp4 127.0.0.1:50004<->127.0.0.1:7890,Established,1,0,
+        tcp4 192.168.1.20:50005<->203.0.113.7:22,Established,1,0,
+        proxyd.77,,0,0,
+        tcp4 127.0.0.1:7890<->*:*,Listen,,,
+        tcp4 192.168.1.20:50006<->198.51.100.4:443,Established,1,0,
+        tcp4 192.168.1.20:50007<->203.0.113.9:443,Established,1,0,
+        """
+        var topology = NetworkTopology(proxies: [SystemProxy(kind: "HTTP", host: "127.0.0.1", port: 7890)], connections: try XCTUnwrap(NetworkReader.parse(text)?.connections))
+        topology.sites = NetworkCommand.parseSites(Data(report.utf8))
+        let map = NetworkMap(topology), sites = map.sites(owners: [:], limit: 10) { Traffic(down: Double($0.received), up: 0) }
+        XCTAssertEqual(sites.proxied.map(\.name).first, "example.com")
+        XCTAssertEqual(sites.proxied.map(\.connections.count), [2, 1])
+        XCTAssertEqual(sites.proxied.map(\.kind), [.named, .unknown])
+        XCTAssertEqual(sites.proxied[0].facts.map(\.value), ["节点 2", "节点"])
+        XCTAssertEqual(Set(sites.direct.map(\.name)), ["site.com.cn", "203.0.113.7"])
+        // 代理按规则放行的那条从直连出口走。
+        XCTAssertEqual(map[NetworkMap.proxied]?.connections.map(\.remote.port), [443])
+        XCTAssertEqual(map[NetworkMap.direct]?.connections.count, 2)
+        XCTAssertEqual(map.sites(owners: [:], limit: 2) { _ in Traffic() }.proxied.map(\.kind), [.others])
+        XCTAssertEqual(NetworkSite.mainDomain("203.0.113.7"), "203.0.113.7")
+    }
+
     func testUnknownColumnsAreRejected() {
-        XCTAssertNil(NetworkReader.parseConnections(",bytes_in,state,bytes_out,\nA.1,,0,0,"))
-        XCTAssertNil(NetworkReader.parseConnections(""))
+        XCTAssertNil(NetworkReader.parse(",bytes_in,state,bytes_out,\nA.1,,0,0,"))
+        XCTAssertNil(NetworkReader.parse(""))
     }
 
     func testAddressRanges() throws {

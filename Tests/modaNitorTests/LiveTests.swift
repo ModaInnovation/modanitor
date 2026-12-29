@@ -268,9 +268,17 @@ final class LiveTests: XCTestCase {
         let controller = AppController(monitor: monitor)
         controller.expandedApp = snapshot.apps.max { $0.vmMemory < $1.vmMemory }?.id
         controller.expandedHistory = "/Applications/Docker.app"
-        await controller.network.refresh()
-        try await Task.sleep(for: .seconds(2))
-        await controller.network.refresh()
+        // 页面在下面离屏渲染，不会自己触发 watch，这里代替它保持打开。
+        let watching = Task { await controller.network.watch() }
+        controller.network.start()
+        defer {
+            watching.cancel()
+            controller.network.stop()
+        }
+        try await Task.sleep(for: .seconds(18))
+        // 各应用相加可以因代理重复计算而超过整机，但不该差出一个数量级。
+        let used = monitor.traffic.today.bytes, whole = used[TrafficMeter.machine] ?? DiskBytes()
+        print("网络 整机", whole, "应用", used.filter { $0.key != TrafficMeter.machine }.values.reduce(DiskBytes(), +), "已识别站点", controller.network.topology.sites.count)
         if ProcessInfo.processInfo.environment["MODANITOR_PROBE"] != nil {
             await controller.network.probeOutside()
         }
@@ -283,9 +291,14 @@ final class LiveTests: XCTestCase {
                 try await render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 640), dark, "\(directory)/\(page.rawValue)-\(suffix).png")
             }
             controller.page = .network
-            try await render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 760), dark, "\(directory)/network-full-\(suffix).png")
-            for id in [NetworkMap.host, NetworkMap.proxy, NetworkMap.carrier] {
-                guard let node = controller.network.map?.nodes.first(where: { $0.id == id }) else { continue }
+            for tab in NetworkTab.allCases {
+                controller.networkTab = tab
+                try await render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 760), dark, "\(directory)/network-\(tab)-\(suffix).png")
+            }
+            controller.networkTab = .traffic
+            let sites = controller.network.map?.sites(owners: controller.network.owners, limit: 10, rate: controller.network.rate)
+            for id in [NetworkMap.host, NetworkMap.proxy, NetworkMap.carrier, "site"] {
+                guard let node = id == "site" ? sites?.proxied.first?.node : controller.network.map?.nodes.first(where: { $0.id == id }) else { continue }
                 let detail = NetworkNodeDetail(node: node, monitor: monitor, network: controller.network).padding(14).frame(width: 440).background(ModaTheme.canvas)
                 try await render(detail, nil, dark, "\(directory)/network-\(id)-\(suffix).png")
             }

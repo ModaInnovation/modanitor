@@ -182,11 +182,18 @@ struct HistoryBatch: Sendable {
     var powerMinute: Int?
     var power: PowerState?
     var disk: [DiskBucket] = []
+    /// 下载记在 read，上传记在 written，与磁盘活动共用聚合和曲线。
+    var network: [DiskBucket] = []
     var drives: [SSDPoint] = []
     var failures = 0
+
+    var isEmpty: Bool { rows.isEmpty && disk.isEmpty && network.isEmpty && drives.isEmpty }
 }
 
-/// 占用和供电保留 7 天，磁盘活动保留 30 天。聚合走只读连接，避免堵住每分钟落盘。
+/// 按分钟存增量的两组表，结构相同。
+enum ActivityTable: String, Sendable { case disk, net }
+
+/// 占用和供电保留 7 天，磁盘活动和网络流量保留 30 天。聚合走只读连接，避免堵住每分钟落盘。
 actor HistoryStore {
     struct Failure: Error, CustomStringConvertible {
         let code: Int32
@@ -236,13 +243,24 @@ actor HistoryStore {
                 if !batch.disk.isEmpty {
                     try writer.exec("SAVEPOINT disk")
                     do {
-                        for bucket in batch.disk { try writeDisk(bucket) }
+                        for bucket in batch.disk { try write(bucket, to: .disk) }
                     } catch {
                         try writer.exec("ROLLBACK TO disk")
                         pending.append(HistoryBatch(minute: batch.minute, disk: batch.disk, failures: batch.failures))
                         diskError = error
                     }
                     try writer.exec("RELEASE disk")
+                }
+                if !batch.network.isEmpty {
+                    try writer.exec("SAVEPOINT net")
+                    do {
+                        for bucket in batch.network { try write(bucket, to: .net) }
+                    } catch {
+                        try writer.exec("ROLLBACK TO net")
+                        pending.append(HistoryBatch(minute: batch.minute, network: batch.network, failures: batch.failures))
+                        diskError = error
+                    }
+                    try writer.exec("RELEASE net")
                 }
                 if !batch.drives.isEmpty {
                     try writer.exec("SAVEPOINT drives")
@@ -288,6 +306,9 @@ actor HistoryStore {
                 DELETE FROM disk_sample;
                 DELETE FROM disk_source;
                 DELETE FROM disk_time;
+                DELETE FROM net_sample;
+                DELETE FROM net_source;
+                DELETE FROM net_time;
                 DELETE FROM ssd_sample;
                 DELETE FROM ssd_conflict;
                 COMMIT;
@@ -331,9 +352,9 @@ actor HistoryStore {
         return try await reader.power(since: since, step: step)
     }
 
-    nonisolated func disk(since: Date, until: Date, step: Int) async throws -> DiskReport {
+    nonisolated func disk(since: Date, until: Date, step: Int, table: ActivityTable = .disk) async throws -> DiskReport {
         try await prepareForReading()
-        return try await reader.disk(since: since, until: until, step: step)
+        return try await reader.disk(since: since, until: until, step: step, table: table)
     }
 
     nonisolated func ssd(_ device: String, since: Date, until: Date, step: Int) async throws -> [SSDPoint] {
@@ -371,22 +392,23 @@ actor HistoryStore {
                         HistorySQL.milliwatts(power.inputWatts), HistorySQL.milliwatts(power.loadWatts)])
     }
 
-    private func writeDisk(_ bucket: DiskBucket) throws {
+    private func write(_ bucket: DiskBucket, to table: ActivityTable) throws {
+        let table = table.rawValue
         let stamp = HistorySQL.minute(bucket.date)
         let minute = HistorySQL.Value.int(stamp)
         // 正常退出后可能在同一分钟重新打开。每次只提交已从累加器移走的增量。
         try writer.run("""
-            INSERT INTO disk_time VALUES (?,?) ON CONFLICT(minute) DO UPDATE SET millis = millis + excluded.millis
+            INSERT INTO \(table)_time VALUES (?,?) ON CONFLICT(minute) DO UPDATE SET millis = millis + excluded.millis
             """, [minute, .int(Int64((bucket.seconds * 1000).rounded()))])
         for (key, bytes) in bucket.bytes where bytes != DiskBytes() {
             // 清理每小时一次，存小时即可，避免每分钟改写进程名所在的数据页。
             let id = try writer.query("""
-                INSERT INTO disk_source (app, process, pid, started, last_hour) VALUES (?,?,?,?,?)
+                INSERT INTO \(table)_source (app, process, pid, started, last_hour) VALUES (?,?,?,?,?)
                 ON CONFLICT(pid, started, app, process) DO UPDATE SET last_hour = max(last_hour, excluded.last_hour) RETURNING id
                 """, [.text(key.app), .text(key.name), .int(Int64(key.identity.pid)),
                       .int(Int64(bitPattern: key.identity.started)), .int(stamp / 60)]) { sqlite3_column_int64($0, 0) }[0]
             try writer.run("""
-                INSERT INTO disk_sample VALUES (?,?,?,?) ON CONFLICT(minute, source) DO UPDATE SET
+                INSERT INTO \(table)_sample VALUES (?,?,?,?) ON CONFLICT(minute, source) DO UPDATE SET
                 reads = reads + excluded.reads, writes = writes + excluded.writes
                 """, [minute, .int(id), .real(bytes.read), .real(bytes.written)])
         }
@@ -407,11 +429,13 @@ actor HistoryStore {
         try writer.run("DELETE FROM series WHERE id NOT IN (SELECT DISTINCT series FROM sample)")
         try writer.run("DELETE FROM power WHERE minute < ?", [.int(Int64(minute - Self.keepMinutes))])
         let cutoff = Int64(minute - 30 * 1440)
-        try writer.run("DELETE FROM disk_sample WHERE minute < ?", [.int(cutoff)])
-        try writer.run("DELETE FROM disk_time WHERE minute < ?", [.int(cutoff)])
+        for table in ["disk", "net"] {
+            try writer.run("DELETE FROM \(table)_sample WHERE minute < ?", [.int(cutoff)])
+            try writer.run("DELETE FROM \(table)_time WHERE minute < ?", [.int(cutoff)])
+            try writer.run("DELETE FROM \(table)_source WHERE last_hour < ?", [.int(cutoff / 60)])
+        }
         try writer.run("DELETE FROM ssd_sample WHERE minute < ?", [.int(cutoff)])
         try writer.run("DELETE FROM ssd_conflict WHERE minute < ?", [.int(cutoff)])
-        try writer.run("DELETE FROM disk_source WHERE last_hour < ?", [.int(cutoff / 60)])
         ids = [:]
         lastPrune = minute
     }
@@ -456,12 +480,16 @@ actor HistoryStore {
             // 功率存毫瓦，读不到时留空。
             try writer.exec("CREATE TABLE IF NOT EXISTS power (minute INTEGER PRIMARY KEY, percent INTEGER NOT NULL, plugged INTEGER NOT NULL, input INTEGER, load INTEGER)")
             // 仅记录有活动的进程。独立保存观测时间，区分空闲与未采样。
+            for table in ["disk", "net"] {
+                try writer.exec("""
+                    CREATE TABLE IF NOT EXISTS \(table)_time (minute INTEGER PRIMARY KEY, millis INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS \(table)_source (id INTEGER PRIMARY KEY, app TEXT NOT NULL, process TEXT NOT NULL,
+                        pid INTEGER NOT NULL, started INTEGER NOT NULL, last_hour INTEGER NOT NULL, UNIQUE(pid, started, app, process));
+                    CREATE TABLE IF NOT EXISTS \(table)_sample (minute INTEGER NOT NULL, source INTEGER NOT NULL,
+                        reads INTEGER NOT NULL, writes INTEGER NOT NULL, PRIMARY KEY(minute, source)) WITHOUT ROWID;
+                    """)
+            }
             try writer.exec("""
-                CREATE TABLE IF NOT EXISTS disk_time (minute INTEGER PRIMARY KEY, millis INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS disk_source (id INTEGER PRIMARY KEY, app TEXT NOT NULL, process TEXT NOT NULL,
-                    pid INTEGER NOT NULL, started INTEGER NOT NULL, last_hour INTEGER NOT NULL, UNIQUE(pid, started, app, process));
-                CREATE TABLE IF NOT EXISTS disk_sample (minute INTEGER NOT NULL, source INTEGER NOT NULL,
-                    reads INTEGER NOT NULL, writes INTEGER NOT NULL, PRIMARY KEY(minute, source)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS ssd_sample (minute INTEGER NOT NULL, device TEXT NOT NULL,
                     writes INTEGER NOT NULL, millis INTEGER NOT NULL, PRIMARY KEY(minute, device)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS ssd_conflict (device TEXT PRIMARY KEY, minute INTEGER NOT NULL) WITHOUT ROWID;
@@ -553,14 +581,15 @@ private actor HistoryReader {
             }
     }
 
-    func disk(since: Date, until: Date, step: Int) throws -> DiskReport {
+    func disk(since: Date, until: Date, step: Int, table: ActivityTable) throws -> DiskReport {
         try open()
+        let table = table.rawValue
         let start = HistorySQL.minute(since), end = HistorySQL.minute(until)
         // 聚合共用一次 WAL 快照，防止中途写入或清空导致分母与分子错位。
         try handle.exec("BEGIN")
         defer { try? handle.exec("ROLLBACK") }
         let times = try handle.query("""
-            SELECT (minute - ?1) / ?3 AS bucket, SUM(millis) FROM disk_time
+            SELECT (minute - ?1) / ?3 AS bucket, SUM(millis) FROM \(table)_time
             WHERE minute >= ?1 AND minute < ?2 GROUP BY bucket ORDER BY bucket
             """, [.int(start), .int(end), .int(Int64(step))]) { (sqlite3_column_int64($0, 0), sqlite3_column_double($0, 1) / 1000) }
         var report = DiskReport(total: DiskBucket(date: since), end: until)
@@ -571,8 +600,8 @@ private actor HistoryReader {
             let rows = try handle.query("""
                 SELECT app, process, pid, started, r, w FROM (
                     SELECT source, TOTAL(reads) AS r, TOTAL(writes) AS w
-                    FROM disk_sample WHERE minute >= ? AND minute < ? GROUP BY source
-                ) JOIN disk_source ON disk_source.id = source
+                    FROM \(table)_sample WHERE minute >= ? AND minute < ? GROUP BY source
+                ) JOIN \(table)_source ON \(table)_source.id = source
                 """, [.int(minute), .int(min(end, minute + Int64(step)))]) {
                 let identity = ProcessIdentity(pid: sqlite3_column_int($0, 2), started: UInt64(bitPattern: sqlite3_column_int64($0, 3)))
                 let key = DiskProcess(app: HistorySQL.text($0, 0), name: HistorySQL.text($0, 1), identity: identity)
