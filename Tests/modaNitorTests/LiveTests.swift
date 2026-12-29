@@ -210,7 +210,8 @@ final class LiveTests: XCTestCase {
         for (mode, menuBar) in [(ModaAppearanceMode.light, NSAppearance.Name.darkAqua), (.dark, .aqua)] {
             preference.mode = mode
             let controller = AppController(monitor: monitor)
-            let window = NSWindow(contentRect: CGRect(x: 600, y: 900, width: 40, height: 24), styleMask: .borderless, backing: .buffered, defer: false)
+            let visible = try XCTUnwrap(NSScreen.screens.first).visibleFrame
+            let window = NSWindow(contentRect: CGRect(x: visible.midX, y: visible.maxY - 24, width: 40, height: 24), styleMask: .borderless, backing: .buffered, defer: false)
             window.appearance = NSAppearance(named: menuBar)
             window.isReleasedWhenClosed = false
             let button = NSButton(frame: CGRect(x: 0, y: 0, width: 40, height: 24))
@@ -222,7 +223,13 @@ final class LiveTests: XCTestCase {
             let panel = try XCTUnwrap(app.windows.first { !existing.contains(ObjectIdentifier($0)) && $0.isVisible })
             XCTAssertEqual(panel.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]), mode.nsAppearanceName)
             try await Task.sleep(for: .milliseconds(500))
-            let content = try XCTUnwrap(panel.contentViewController?.view ?? panel.contentView)
+            let content = try XCTUnwrap(controller.popover?.contentViewController?.view)
+            // 底色盖住整个外框（含箭头），内容四周留白一致。
+            let frame = try XCTUnwrap(content.superview)
+            let box = try XCTUnwrap(frame.subviews.compactMap { $0 as? NSBox }.first)
+            XCTAssertEqual(box.frame, frame.bounds)
+            XCTAssertEqual(content.frame.minX, frame.bounds.width - content.frame.maxX, accuracy: 1)
+            XCTAssertEqual(controller.popover?.hasFullSizeContent, false)
             let bitmap = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: content.bounds))
             content.cacheDisplay(in: content.bounds, to: bitmap)
             // 左边距中部没有文字和控件，只有底色。

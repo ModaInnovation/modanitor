@@ -88,7 +88,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     }
     private let defaults: UserDefaults
     private var status: NSStatusItem?
-    private var popover: NSPopover?
+    private(set) var popover: NSPopover?
     private var window: ModaSettingsWindow?
     private var windowOpen = false
     private var terminating = false
@@ -207,9 +207,8 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         if let popover, popover.isShown { return popover.performClose(sender) }
         let next = NSPopover()
         next.behavior = .transient
-        // 不指定时会沿用菜单栏的深浅，与内容配色对不上。内容铺满到箭头，由 PopoverView 画不透明底色。
+        // 不指定时会沿用菜单栏的深浅，与内容配色对不上。
         next.appearance = NSApp.effectiveAppearance
-        next.hasFullSizeContent = true
         next.delegate = self
         let host = NSHostingController(rootView: PopoverView(monitor: monitor, actions: AppActions(
             openPage: { [weak self] in self?.open($0) },
@@ -221,6 +220,15 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         popover = next
         updateWatching()
         next.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+        // 底色铺在弹窗外框上，连箭头一起盖住。不能用 hasFullSizeContent：发布包按旧版 SDK 标记，系统会多算一圈边距。
+        if let frame = host.view.superview {
+            let base = NSBox(frame: frame.bounds)
+            base.boxType = .custom
+            base.borderWidth = 0
+            base.fillColor = ModaTheme.nsCanvas
+            base.autoresizingMask = [.width, .height]
+            frame.addSubview(base, positioned: .below, relativeTo: host.view)
+        }
         host.view.window?.makeKey()
     }
 
