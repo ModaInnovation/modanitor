@@ -195,6 +195,14 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
 
     // MARK: - 菜单栏面板
 
+    private func popoverHeightLimit(for button: NSView) -> CGFloat? {
+        guard let window = button.window, let screen = window.screen else { return nil }
+        let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
+        let visible = screen.visibleFrame
+        // 菜单栏自动隐藏时，可用区域可能包含按钮本身。另给弹窗箭头和边缘留出空间。
+        return max(0, min(visible.maxY, anchor.minY) - visible.minY - 32)
+    }
+
     @objc func togglePopover(_ sender: NSView) {
         if let popover, popover.isShown { return popover.performClose(sender) }
         let next = NSPopover()
@@ -204,7 +212,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
             openPage: { [weak self] in self?.open($0) },
             openTarget: { [weak self] in self?.open($0) },
             quit: { [weak self] in self?.quit($0) }
-        )).appLocale().modaAppearance())
+        ), maxHeight: popoverHeightLimit(for: sender)).appLocale().modaAppearance())
         host.sizingOptions = .preferredContentSize
         next.contentViewController = host
         popover = next
