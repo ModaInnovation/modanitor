@@ -11,6 +11,32 @@ struct MetricPicker: View {
     }
 }
 
+struct SortHeader: View {
+    let title: String
+    let ascending: Bool?
+    let width: CGFloat?
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title).fontWeight(ascending == nil ? .regular : .semibold)
+                Image(systemName: ascending.map { $0 ? "chevron.up" : "chevron.down" } ?? "chevron.up.chevron.down")
+                    .font(.system(size: 8, weight: .semibold)).opacity(ascending == nil ? 0.55 : 1).accessibilityHidden(true)
+            }
+            .font(ModaTypography.caption)
+            .foregroundStyle(ascending == nil ? ModaTheme.quiet : ModaTheme.accentText)
+            .lineLimit(1)
+            .frame(maxWidth: width ?? .infinity, alignment: .leading)
+            .frame(height: 32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(tr("按\(title)排序", "Sort by \(title)"))
+        .accessibilityValue(ascending.map { $0 ? tr("正序", "Ascending") : tr("倒序", "Descending") } ?? "")
+    }
+}
+
 struct SearchField: View {
     @Binding var text: String
     @FocusState private var focused: Bool

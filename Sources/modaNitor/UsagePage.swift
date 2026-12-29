@@ -4,24 +4,25 @@ import ModaDesign
 import SwiftUI
 
 private enum Column {
-    static let memory: CGFloat = 128
-    static let cpu: CGFloat = 116
-    static let count: CGFloat = 44
-    static let action: CGFloat = 62
+    static let metric: CGFloat = 102
+    static let meterWidth: CGFloat = 28
+    static let meterSpacing: CGFloat = 6
+    static let count: CGFloat = 36
+    static let action: CGFloat = 46
 }
 
 struct UsagePage: View {
     @ObservedObject var controller: AppController
     @ObservedObject var monitor: Monitor
     @AppStorage("usageSort") private var byCPU = false
+    @ViewState private var ascending: Bool?
     @ViewState private var showAll = false
     private let shortList = 12
 
     var body: some View {
         if let snapshot = monitor.snapshot {
-            let sorted = snapshot.apps.sorted {
-                byCPU ? ($0.cores, $0.memory) > ($1.cores, $1.memory) : ($0.memory, $0.cores) > ($1.memory, $1.cores)
-            }
+            let sort = UsageSort(byCPU: byCPU, ascending: ascending)
+            let sorted = snapshot.apps.sorted(by: sort.precedes)
             // 从诊断结果点进来的应用即使排在后面也要露出来。
             let searching = !controller.query.trimmingCharacters(in: .whitespaces).isEmpty
             let visible = showAll || searching ? sorted : sorted.enumerated().filter { $0.offset < shortList || $0.element.id == controller.expandedApp }.map(\.element)
@@ -30,18 +31,17 @@ struct UsagePage: View {
             }
             let running = monitor.runningApplications
             HStack {
-                MetricPicker(byCPU: $byCPU)
                 SearchField(text: $controller.query)
                 Text(summary(snapshot)).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet).fixedSize()
             }
             ModaSettingsCard {
-                if matches.isEmpty { NoMatches(query: $controller.query) } else { header }
+                if matches.isEmpty { NoMatches(query: $controller.query) } else { header(sort) }
                 // 全部展开有几百行，只创建看得到的部分。
                 LazyVStack(spacing: 0) {
                     ForEach(matches, id: \.app.id) { app, processes in
                         ModaSettingsDivider()
-                        UsageRow(app: app, matches: processes.sorted { byCPU ? $0.cores > $1.cores : $0.memory > $1.memory }, byCPU: byCPU,
-                                 share: byCPU ? app.cores / max(sorted.first?.cores ?? 1, 0.01) : Double(app.memory) / Double(max(sorted.first?.memory ?? 1, 1)),
+                        UsageRow(app: app, matches: processes.sorted(by: sort.precedes), byCPU: byCPU,
+                                 share: sort.share(of: app, in: sorted),
                                  running: running, processes: snapshot.processesByPID, ownerByPID: snapshot.ownerByPID, controller: controller)
                     }
                 }
@@ -55,18 +55,25 @@ struct UsagePage: View {
         }
     }
 
-    private var header: some View {
+    private func header(_ sort: UsageSort) -> some View {
         HStack(spacing: 8) {
             Text(tr("应用", "App")).frame(maxWidth: .infinity, alignment: .leading)
-            Text(tr("内存", "Memory")).frame(width: byCPU ? 64 : Column.memory, alignment: .leading)
-            Text(tr("处理器", "CPU")).frame(width: byCPU ? Column.cpu : 64, alignment: .leading)
+            metricHeader(tr("内存", "Memory"), cpu: false, sort: sort)
+            metricHeader(tr("处理器", "CPU"), cpu: true, sort: sort)
             Text(tr("进程", "Procs")).frame(width: Column.count, alignment: .leading)
             Color.clear.frame(width: Column.action, height: 1)
         }
         .font(ModaTypography.caption)
         .foregroundStyle(ModaTheme.quiet)
         .frame(height: 32)
-        .accessibilityHidden(true)
+    }
+
+    private func metricHeader(_ title: String, cpu: Bool, sort: UsageSort) -> some View {
+        SortHeader(title: title, ascending: sort.byCPU == cpu ? sort.ascending : nil, width: Column.metric) {
+            let next = sort.next(byCPU: cpu)
+            byCPU = next.byCPU
+            ascending = next.ascending
+        }
     }
 
     private func summary(_ snapshot: Snapshot) -> String {
@@ -112,8 +119,8 @@ private struct UsageRow: View {
                 .accessibilityLabel(app.name)
                 .accessibilityValue("\(Format.memory(app.memory)), \(Format.cores(app.cores))")
                 .accessibilityHint(expanded ? tr("收起说明", "Hide details") : tr("展开说明", "Show details"))
-                value(Format.memory(app.memory), meter: !byCPU, width: byCPU ? 64 : Column.memory)
-                value(Format.cores(app.cores), meter: byCPU, width: byCPU ? Column.cpu : 64)
+                value(Format.memory(app.memory), meter: !byCPU)
+                value(Format.cores(app.cores), meter: byCPU)
                 Text(verbatim: "\(app.count)").frame(width: Column.count, alignment: .leading)
                 trailing.frame(width: Column.action, alignment: .trailing)
             }
@@ -129,8 +136,9 @@ private struct UsageRow: View {
             Text(verbatim: process.name).lineLimit(1).truncationMode(.middle).help(process.name)
                 .padding(.leading, 42).frame(maxWidth: .infinity, alignment: .leading)
             // 和上面一行的数字对齐，让开占用条的位置。
-            Text(Format.memory(process.memory)).padding(.leading, byCPU ? 0 : 56).frame(width: byCPU ? 64 : Column.memory, alignment: .leading)
-            Text(Format.cores(process.cores)).padding(.leading, byCPU ? 56 : 0).frame(width: byCPU ? Column.cpu : 64, alignment: .leading)
+            let inset = Column.meterWidth + Column.meterSpacing
+            Text(Format.memory(process.memory)).padding(.leading, byCPU ? 0 : inset).frame(width: Column.metric, alignment: .leading)
+            Text(Format.cores(process.cores)).padding(.leading, byCPU ? inset : 0).frame(width: Column.metric, alignment: .leading)
             Text(verbatim: "\(process.count)").frame(width: Column.count, alignment: .leading)
             Color.clear.frame(width: Column.action, height: 1)
         }
@@ -140,17 +148,17 @@ private struct UsageRow: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func value(_ text: String, meter: Bool, width: CGFloat) -> some View {
-        HStack(spacing: 8) {
+    private func value(_ text: String, meter: Bool) -> some View {
+        HStack(spacing: Column.meterSpacing) {
             if meter {
                 Capsule().fill(ModaTheme.well)
-                    .overlay(alignment: .leading) { Capsule().fill(ModaTheme.accent).frame(width: max(2, 48 * min(share, 1))) }
-                    .frame(width: 48, height: 5)
+                    .overlay(alignment: .leading) { Capsule().fill(ModaTheme.accent).frame(width: max(2, Column.meterWidth * min(share, 1))) }
+                    .frame(width: Column.meterWidth, height: 5)
                     .accessibilityHidden(true)
             }
             Text(text).lineLimit(1).fixedSize()
         }
-        .frame(width: width, alignment: .leading)
+        .frame(width: Column.metric, alignment: .leading)
     }
 
     @ViewBuilder private var trailing: some View {

@@ -226,24 +226,9 @@ struct HistoryPage: View {
     }
 
     private func header(_ column: HistorySort.Column, _ title: String, width: CGFloat?) -> some View {
-        let active = sort?.column == column ? sort : nil
-        return Button { sort = HistorySort.next(sort, clicking: column) } label: {
-            HStack(spacing: 4) {
-                Text(title).fontWeight(active == nil ? .regular : .semibold)
-                Image(systemName: active.map { $0.ascending ? "chevron.up" : "chevron.down" } ?? "chevron.up.chevron.down")
-                    .font(.system(size: 8, weight: .semibold)).opacity(active == nil ? 0.55 : 1).accessibilityHidden(true)
-            }
-            .font(ModaTypography.caption)
-            .foregroundStyle(active == nil ? ModaTheme.quiet : ModaTheme.accentText)
-            .lineLimit(1)
-            // 整列都能点，不只是文字。
-            .frame(maxWidth: width ?? .infinity, alignment: .leading)
-            .frame(height: 32)
-            .contentShape(Rectangle())
+        SortHeader(title: title, ascending: sort?.column == column ? sort?.ascending : nil, width: width) {
+            sort = HistorySort.next(sort, clicking: column)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(tr("按\(title)排序", "Sort by \(title)"))
-        .accessibilityValue(active.map { $0.ascending ? tr("正序", "Ascending") : tr("倒序", "Descending") } ?? "")
     }
 
     @ViewBuilder private func numbers(_ average: String, _ peak: String, _ time: String) -> some View {
