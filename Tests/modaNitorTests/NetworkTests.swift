@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import modaNitor
 
@@ -58,6 +59,12 @@ final class NetworkTests: XCTestCase {
         XCTAssertEqual(map["link.en0"]?.detail, "192.168.1.20/24", "同时有两种地址时站名显示 IPv4")
         XCTAssertEqual(map.branches.map(\.id), ["system"])
         XCTAssertNil(NetworkMap(NetworkTopology()).primaryLink)
+        // 只有一个网关时收进网卡详情，出现上级内网才展开路径。
+        XCTAssertTrue(map.showsPath)
+        var plain = topology
+        plain.connections.removeAll { topology.zone(of: $0) == .upstream }
+        XCTAssertFalse(NetworkMap(plain).showsPath)
+        XCTAssertTrue(NetworkMap(plain)["link.en0"]?.facts.contains { $0.value == "192.168.1.1" } == true)
         // 代理程序不算应用；同一应用的直连与代理连接分开。
         let apps = map.passengers(owners: [42: "/Applications/Browser.app"], names: [:], limit: 6) { _ in Traffic(down: 1, up: 0) }
         XCTAssertEqual(apps.map(\.name), ["Browser"])
@@ -197,6 +204,18 @@ final class NetworkTests: XCTestCase {
         XCTAssertEqual(TrafficMeter.bytes(from: old, to: new, finished: finished, isLocal: isLocal), [42: DiskBytes(read: 200, written: 100)])
     }
 
+    /// 代理是系统进程，没有准确计数。一次经代理的下载不能算成代理的上传。
+    func testProxyForwardingIsNotCountedAsUpload() throws {
+        func reading(_ body: String) throws -> NetworkReading { try XCTUnwrap(NetworkReader.parse(",state,bytes_in,bytes_out,\n" + body)) }
+        let listen = "tcp4 127.0.0.1:7890<->*:*,Listen,,,"
+        let old = try reading("proxyd.77,,0,0,\n\(listen)"), new = try reading("proxyd.77,,9100,9200,\n\(listen)\nApp.42,,9000,100,")
+        let finished = try reading("App.42,,0,0,\ntcp4 127.0.0.1:50009<->127.0.0.1:7890,Closed,9000,100,").connections
+        let topology = NetworkTopology(proxies: [SystemProxy(kind: "HTTP", host: "127.0.0.1", port: 7890)])
+        // 代理从外网收 9000、向外网发 200；另外的 100 和 9000 是与应用之间的。
+        XCTAssertEqual(TrafficMeter.bytes(from: old, to: new, finished: finished) { topology.zone(of: $0) == .local },
+                       [77: DiskBytes(read: 9000, written: 200), 42: DiskBytes(read: 9000, written: 100)])
+    }
+
     /// 真实建立一条转瞬即逝的本机连接，确认系统接口仍给出地址和字节数。
     func testSystemReportsShortLivedConnections() async throws {
         let closed = try XCTUnwrap(ClosedConnections())
@@ -218,8 +237,10 @@ final class NetworkTests: XCTestCase {
     }
 
     func testProxyReportNamesSitesAndSplitsExits() throws {
-        XCTAssertEqual(NetworkCommand.controlSocket("/a b/mihomo -d /x -ext-ctl-unix /var/run/a b/m.sock -f /y"), "/var/run/a b/m.sock")
-        XCTAssertNil(NetworkCommand.controlSocket("/usr/bin/other -d /x"))
+        XCTAssertEqual(NetworkCommand.controlSocket("    0 /a b/mihomo -d /x -ext-ctl-unix /var/run/a b/m.sock -f /y"), "/var/run/a b/m.sock")
+        XCTAssertNil(NetworkCommand.controlSocket("  502 /a/mihomo -ext-ctl-unix /tmp/m.sock", user: 501), "其他用户的进程不采信")
+        XCTAssertFalse(NetworkCommand.isTrusted("/etc/hosts"), "普通文件不能当成控制接口")
+        XCTAssertNil(NetworkCommand.controlSocket("0 /usr/bin/other -d /x"))
         func item(_ port: Int, _ host: String, _ address: String, _ line: String) -> String {
             #"{"metadata":{"network":"tcp","sourceIP":"127.0.0.1","sourcePort":"\#(port)","host":"\#(host)","destinationIP":"\#(address)","destinationPort":"443"},"chains":["\#(line)","组"],"rule":"Match"}"#
         }
@@ -250,6 +271,60 @@ final class NetworkTests: XCTestCase {
         XCTAssertEqual(map[NetworkMap.direct]?.connections.count, 2)
         XCTAssertEqual(map.sites(owners: [:], limit: 2) { _ in Traffic() }.proxied.map(\.kind), [.others])
         XCTAssertEqual(NetworkSite.mainDomain("203.0.113.7"), "203.0.113.7")
+    }
+
+    func testCountriesUseTheRealDestination() throws {
+        func item(_ port: Int, _ host: String, _ address: String, _ remote: String, _ line: String) -> String {
+            #"{"metadata":{"network":"tcp","sourceIP":"127.0.0.1","sourcePort":"\#(port)","host":"\#(host)","destinationIP":"\#(address)","destinationPort":"443","remoteDestination":"\#(remote)"},"chains":["\#(line)"]}"#
+        }
+        let report = #"{"connections":["# + [item(1, "a.test", "", "8.8.8.8", "节点"), item(2, "b.test", "", "114.114.114.114", "DIRECT"), item(3, "c.test", "133.11.0.1", "8.8.8.8", "节点")].joined(separator: ",") + "]}"
+        let sites = NetworkCommand.parseSites(Data(report.utf8))
+        func codes(_ port: Int) throws -> [String] {
+            let connection = try XCTUnwrap(NetworkReader.parse(",state,bytes_in,bytes_out,\nApp.1,,0,0,\ntcp4 127.0.0.1:\(port)<->127.0.0.1:7890,Established,1,0,")?.connections.first)
+            return SiteLocator.codes(of: connection, site: sites[connection.source], located: ["a.test": ["US", "JP"]])
+        }
+        XCTAssertEqual(try codes(1), ["US", "JP"], "代理节点的地址不能当成目标，用查询到的全部地区")
+        XCTAssertEqual(try codes(2), ["CN"])
+        XCTAssertEqual(try codes(3), ["JP"])
+    }
+
+    @MainActor func testLocatorCachesRetriesAndAccumulates() async {
+        let calls = OSAllocatedUnfairLock(initialState: [String]())
+        let locator = SiteLocator { host in
+            let count = calls.withLock { $0.append(host); return $0.filter { $0 == host }.count }
+            return host == "bad.test" ? nil : [IPAddress(count == 1 ? "8.8.8.8" : "133.11.0.1")!]
+        }
+        let now = Date()
+        let first = await locator.locate(["a.test", "bad.test"], now: now), again = await locator.locate(["a.test", "bad.test"], now: now + 60)
+        XCTAssertTrue(first)
+        XCTAssertFalse(again)
+        XCTAssertEqual(calls.withLock { $0.count }, 2)
+        _ = await locator.locate(["a.test", "bad.test"], now: now + 400)
+        XCTAssertEqual(calls.withLock { $0.last }, "bad.test")
+        _ = await locator.locate(["a.test"], now: now + 2000)
+        XCTAssertEqual(locator.countries, ["a.test": ["US", "JP"]])
+        XCTAssertEqual(SiteLocator.parse(Data(#"{"Answer":[{"type":5,"data":"x.test."},{"type":1,"data":"8.8.8.8"}]}"#.utf8)), [IPAddress("8.8.8.8")!])
+        XCTAssertNil(SiteLocator.parse(Data("<html>".utf8)))
+    }
+
+    @MainActor func testSiteTrafficIsStoredHourlyAndCleared() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let start = Calendar.current.startOfDay(for: Date()) + 36_000
+        let monitor = Monitor(defaults: UserDefaults(suiteName: "modaNitorTests.sites")!, logURL: folder.appendingPathComponent("log.json"), historyURL: folder.appendingPathComponent("history.sqlite"))
+        func key(_ app: String, _ record: SiteRecord) -> DiskProcess { DiskProcess(app: app, name: record.text, identity: TrafficMeter.identity) }
+        let one = SiteRecord(proxied: true, site: "a.test", codes: ["US"]), two = SiteRecord(proxied: true, site: "a.test", codes: ["JP", "US"]), local = SiteRecord(proxied: false, site: "8.8.8.8", codes: ["US"])
+        for (time, record) in [(10.0, one), (70, two), (130, local), (3700, one)] {
+            await monitor.recordTraffic(DiskBucket(date: start + time, seconds: 5), sites: [key("App", record): DiskBytes(read: 100, written: 10), key("Other", record): DiskBytes(read: 1, written: 0)])
+        }
+        await monitor.stop()?.value
+        let rows = await monitor.siteUsage(app: "App", since: start + 30, until: start + 7200)
+        XCTAssertEqual(rows.map(\.site), ["a.test", "8.8.8.8"])
+        XCTAssertEqual(rows[0].bytes, DiskBytes(read: 300, written: 30))
+        XCTAssertEqual(Set(rows[0].codes), ["US", "JP"])
+        await monitor.clearHistory()
+        let cleared = await monitor.siteUsage(app: "App", since: start, until: start + 7200)
+        XCTAssertTrue(cleared.isEmpty)
     }
 
     func testUnknownColumnsAreRejected() {

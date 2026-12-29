@@ -184,14 +184,16 @@ struct HistoryBatch: Sendable {
     var disk: [DiskBucket] = []
     /// 下载记在 read，上传记在 written，与磁盘活动共用聚合和曲线。
     var network: [DiskBucket] = []
+    /// 各应用到各站点的流量，按小时合计。
+    var sites: [DiskBucket] = []
     var drives: [SSDPoint] = []
     var failures = 0
 
-    var isEmpty: Bool { rows.isEmpty && disk.isEmpty && network.isEmpty && drives.isEmpty }
+    var isEmpty: Bool { rows.isEmpty && disk.isEmpty && network.isEmpty && sites.isEmpty && drives.isEmpty }
 }
 
 /// 按分钟存增量的两组表，结构相同。
-enum ActivityTable: String, Sendable { case disk, net }
+enum ActivityTable: String, CaseIterable, Sendable { case disk, net, site }
 
 /// 占用和供电保留 7 天，磁盘活动和网络流量保留 30 天。聚合走只读连接，避免堵住每分钟落盘。
 actor HistoryStore {
@@ -251,13 +253,14 @@ actor HistoryStore {
                     }
                     try writer.exec("RELEASE disk")
                 }
-                if !batch.network.isEmpty {
+                if !batch.network.isEmpty || !batch.sites.isEmpty {
                     try writer.exec("SAVEPOINT net")
                     do {
                         for bucket in batch.network { try write(bucket, to: .net) }
+                        for bucket in batch.sites { try write(bucket, to: .site) }
                     } catch {
                         try writer.exec("ROLLBACK TO net")
-                        pending.append(HistoryBatch(minute: batch.minute, network: batch.network, failures: batch.failures))
+                        pending.append(HistoryBatch(minute: batch.minute, network: batch.network, sites: batch.sites, failures: batch.failures))
                         diskError = error
                     }
                     try writer.exec("RELEASE net")
@@ -309,6 +312,9 @@ actor HistoryStore {
                 DELETE FROM net_sample;
                 DELETE FROM net_source;
                 DELETE FROM net_time;
+                DELETE FROM site_sample;
+                DELETE FROM site_source;
+                DELETE FROM site_time;
                 DELETE FROM ssd_sample;
                 DELETE FROM ssd_conflict;
                 COMMIT;
@@ -429,7 +435,7 @@ actor HistoryStore {
         try writer.run("DELETE FROM series WHERE id NOT IN (SELECT DISTINCT series FROM sample)")
         try writer.run("DELETE FROM power WHERE minute < ?", [.int(Int64(minute - Self.keepMinutes))])
         let cutoff = Int64(minute - 30 * 1440)
-        for table in ["disk", "net"] {
+        for table in ActivityTable.allCases.map(\.rawValue) {
             try writer.run("DELETE FROM \(table)_sample WHERE minute < ?", [.int(cutoff)])
             try writer.run("DELETE FROM \(table)_time WHERE minute < ?", [.int(cutoff)])
             try writer.run("DELETE FROM \(table)_source WHERE last_hour < ?", [.int(cutoff / 60)])
@@ -480,7 +486,7 @@ actor HistoryStore {
             // 功率存毫瓦，读不到时留空。
             try writer.exec("CREATE TABLE IF NOT EXISTS power (minute INTEGER PRIMARY KEY, percent INTEGER NOT NULL, plugged INTEGER NOT NULL, input INTEGER, load INTEGER)")
             // 仅记录有活动的进程。独立保存观测时间，区分空闲与未采样。
-            for table in ["disk", "net"] {
+            for table in ActivityTable.allCases.map(\.rawValue) {
                 try writer.exec("""
                     CREATE TABLE IF NOT EXISTS \(table)_time (minute INTEGER PRIMARY KEY, millis INTEGER NOT NULL);
                     CREATE TABLE IF NOT EXISTS \(table)_source (id INTEGER PRIMARY KEY, app TEXT NOT NULL, process TEXT NOT NULL,

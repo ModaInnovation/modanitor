@@ -28,6 +28,26 @@ enum TrafficMeter {
         }
     }
 
+    /// 各应用到各站点的流量。代理程序转发的那一段不重复记。
+    static func sites(from old: NetworkReading, to new: NetworkReading, finished: [NetworkConnection], topology: NetworkTopology,
+                      known: [String: ProxySite], owners: [pid_t: String], located: [String: [String]]) -> [DiskProcess: DiskBytes] {
+        let before = Dictionary(old.connections.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        let alive = Set(new.connections.map(\.key)), proxies = topology.proxyPIDs
+        var result: [DiskProcess: DiskBytes] = [:]
+        for item in new.connections + finished.filter({ !alive.contains($0.key) }) where !proxies.contains(item.pid) {
+            let start = before[item.key]
+            let bytes = DiskCounters(read: item.received, written: item.sent).delta(from: DiskCounters(read: start?.received ?? 0, written: start?.sent ?? 0))
+            guard bytes != DiskBytes(), let zone = topology.zone(of: item), zone != .local else { continue }
+            let viaProxy = zone == .proxy, site = viaProxy ? known[item.source] : nil
+            let record = SiteRecord(proxied: viaProxy && site?.isDirect != true,
+                                    site: site.map { NetworkSite.mainDomain($0.host) } ?? (viaProxy ? "" : item.remote.address?.text ?? ""),
+                                    codes: viaProxy && site == nil ? [] : SiteLocator.codes(of: item, site: site, located: located))
+            let key = DiskProcess(app: owners[item.pid] ?? item.process, name: record.text, identity: identity)
+            result[key] = (result[key] ?? DiskBytes()) + bytes
+        }
+        return result
+    }
+
     /// 只算离开这台 Mac 或交给代理的部分，本机程序之间的通信不算网络流量。
     static func bytes(from old: NetworkReading, to new: NetworkReading, finished: [NetworkConnection] = [], isLocal: (NetworkConnection) -> Bool) -> [pid_t: DiskBytes] {
         let before = Dictionary(old.connections.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
@@ -35,6 +55,15 @@ enum TrafficMeter {
         let current = Dictionary(grouping: new.connections, by: \.pid)
         let closed = Dictionary(grouping: old.connections.filter { !alive.contains($0.key) }, by: \.pid)
         let exact = Dictionary(grouping: finished, by: \.pid)
+        // 系统进程（如代理）断开的连接看不到准确字节数，但本机另一端的应用看得到，收发对调就是它的本机部分。
+        let listeners = Dictionary(new.connections.filter(\.isListening).compactMap { item in item.local.port.map { ($0, item.pid) } }, uniquingKeysWith: { first, _ in first })
+        var mirrored: [pid_t: DiskBytes] = [:]
+        for item in finished where item.remote.address?.isLoopback == true {
+            guard let port = item.remote.port, let pid = listeners[port], exact[pid] == nil else { continue }
+            let start = before[item.key]
+            let bytes = DiskCounters(read: item.sent, written: item.received).delta(from: DiskCounters(read: start?.sent ?? 0, written: start?.received ?? 0))
+            mirrored[pid] = (mirrored[pid] ?? DiskBytes()) + bytes
+        }
         var result: [pid_t: DiskBytes] = [:]
         for (pid, counter) in new.processes {
             let last = old.processes[pid].flatMap { $0.name == counter.name ? $0 : nil }
@@ -57,6 +86,9 @@ enum TrafficMeter {
                     outside = outside + DiskCounters(read: item.received, written: item.sent)
                         .delta(from: DiskCounters(read: start?.received ?? 0, written: start?.sent ?? 0))
                 }
+            } else if let inside = mirrored[pid] {
+                known = known + inside
+                share = 1
             } else {
                 let sample = closed[pid] ?? current[pid] ?? []
                 share = sample.isEmpty ? 1 : Double(sample.filter { !isLocal($0) }.count) / Double(sample.count)
@@ -83,7 +115,7 @@ final class ClosedConnections: @unchecked Sendable {
     private var destroy: (@convention(c) (Ref) -> Void)?
     // 以下只在 queue 上读写。
     private var live: [Ref: NetworkConnection] = [:]
-    private var finished: [NetworkConnection] = []
+    private var finished: [(item: NetworkConnection, at: UInt64)] = []
 
     init?() {
         guard let library = dlopen("/System/Library/PrivateFrameworks/NetworkStatistics.framework/NetworkStatistics", RTLD_LAZY) else { return nil }
@@ -104,7 +136,7 @@ final class ClosedConnections: @unchecked Sendable {
                 guard let self, let item = live.removeValue(forKey: source) else { return }
                 // 长时间没人取走时丢掉旧的，不无限增长。
                 if finished.count >= 20_000 { finished.removeAll() }
-                if item.received + item.sent > 0 { finished.append(item) }
+                if item.received + item.sent > 0 { finished.append((item, DispatchTime.now().uptimeNanoseconds)) }
             }
             describe(source)
         }
@@ -115,10 +147,11 @@ final class ClosedConnections: @unchecked Sendable {
 
     deinit { if let manager { destroy?(manager) } }
 
-    func take() -> [NetworkConnection] {
+    /// 只取这一时刻之前断开的，之后的还没算进这一轮读数，留到下一轮。
+    func take(until limit: UInt64 = .max) -> [NetworkConnection] {
         queue.sync {
-            defer { finished = [] }
-            return finished
+            defer { finished.removeAll { $0.at <= limit } }
+            return finished.filter { $0.at <= limit }.map(\.item)
         }
     }
 
@@ -154,6 +187,8 @@ final class NettopStream: @unchecked Sendable {
     private var stopped = false
 
     static let interval = 5.0
+    /// 输出安静这么久就当作一轮结束。
+    static let settling = 0.3
     /// 应用退出或崩溃时输入管道关闭，由 sh 结束 nettop，否则它会空转并占满处理器。
     private static let guarded = """
         exec 3<&0
@@ -239,7 +274,7 @@ final class NettopStream: @unchecked Sendable {
         // 每轮输出一次写完，没有结束标记，安静片刻就当作一轮。
         let work = DispatchWorkItem { [weak self] in self?.finishBlock() }
         settle = work
-        queue.asyncAfter(deadline: .now() + 0.3, execute: work)
+        queue.asyncAfter(deadline: .now() + Self.settling, execute: work)
     }
 
     private func finishBlock() {

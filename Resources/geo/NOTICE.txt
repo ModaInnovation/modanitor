@@ -1,0 +1,7 @@
+countries.bin
+  IP Geolocation by DB-IP (https://db-ip.com), IP to Country Lite, licensed under CC BY 4.0
+  (https://creativecommons.org/licenses/by/4.0/). Packaged by @ip-location-db/dbip-country.
+  Changes: ranges were merged and repacked, and Cloudflare anycast ranges were set to their registered country.
+
+flags/
+  circle-flags by HatScripts, MIT License (see flags/LICENSE.md), https://github.com/HatScripts/circle-flags

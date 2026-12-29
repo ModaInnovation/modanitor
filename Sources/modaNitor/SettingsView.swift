@@ -150,6 +150,13 @@ struct GeneralPage: View {
                 }
             }
         }
+        ModaSettingsSection(tr("网络", "Network")) {
+            ModaSettingRow(tr("查询代理站点的国家或地区", "Look up where proxied sites are"),
+                           detail: tr("把域名经你的代理发给 Cloudflare DNS（1.1.1.1），用来显示国旗。", "Sends host names through your proxy to Cloudflare DNS (1.1.1.1) to show flags.")) {
+                Toggle("", isOn: Binding(get: { controller.network.locatesSites }, set: { controller.network.locatesSites = $0; controller.objectWillChange.send() }))
+                    .labelsHidden().accessibilityLabel(tr("查询代理站点的国家或地区", "Look up where proxied sites are"))
+            }
+        }
         NotificationHint(notifications: controller.notifications)
         ModaDiagnosticsSection(config: AppController.feedback, center: .shared)
             .onAppear {

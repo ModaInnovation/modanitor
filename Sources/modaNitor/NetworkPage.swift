@@ -32,6 +32,11 @@ struct NetworkPage: View {
         case .connections: ConnectionsView(monitor: monitor, network: network, query: $query)
         case .map: NetworkMapView(monitor: monitor, network: network)
         }
+        HStack(spacing: 4) {
+            Text(tr("国旗按 IP 推断，全球共用的地址按登记地显示。", "Flags are inferred from IP addresses. Anycast addresses use their registered country."))
+            Link(tr("数据来自 DB-IP", "IP Geolocation by DB-IP"), destination: URL(string: "https://db-ip.com")!).foregroundStyle(ModaTheme.accentText)
+        }
+        .font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
     }
 }
 
@@ -53,17 +58,21 @@ private struct NetworkMapView: View {
                     }
                     if !map.branches.isEmpty { LegendItem(title: tr("虚拟网", "Virtual"), color: NetworkTint.virtual, line: true) }
                     Spacer(minLength: 0)
+                    if network.outside != nil, !network.probing {
+                        Button(tr("收起路径", "Hide path")) { network.hideOutside() }
+                    }
                     Button(network.probing ? tr("正在探测…", "Tracing…") : tr("探测外网路径", "Trace internet path")) { Task { await network.probeOutside() } }
                         .disabled(network.probing)
                         .help(tr("向公共 DNS 逐跳探测，并向 Cloudflare 查询出口 IP。", "Traces hops to a public DNS server and asks Cloudflare for your public IP."))
                 }
                 .font(ModaTypography.caption)
                 .buttonStyle(ActionStyle(size: .small))
+                if !network.locatesSites, !network.unlocated.isEmpty { LocateSitesPrompt(network: network) }
                 if network.connectionsUnavailable {
                     ModaInlineBanner(tone: .warning, message: tr("暂时读不到连接，图中只有网卡和路由。", "Connections are unavailable. Only interfaces and routes are shown."))
                 }
                 let apps = map.passengers(owners: network.owners, names: monitor.appNames, limit: 9, pinned: pinned, rate: network.rate)
-                let sites = map.sites(owners: network.owners, limit: 11, pinned: pinnedSites, rate: network.rate)
+                let sites = map.sites(owners: network.owners, limit: 11, pinned: pinnedSites, codes: network.codes, rate: network.rate)
                 VStack(spacing: 0) {
                     RouteMap(map: map, apps: apps, proxied: sites.proxied, direct: sites.direct, selected: $selected, hovered: $hovered, detail: detail)
                         .onChange(of: hovered != nil || selected != nil) { _, busy in
@@ -75,8 +84,8 @@ private struct NetworkMapView: View {
             } else {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity)
             }
-            Text(tr("线越粗，流量越大。经代理的站点名由本机代理提供，直连只能看到地址。每 5 秒刷新，不读取内容，也不保存去向。探测会向外网发送请求。",
-                    "Thicker lines carry more traffic. Site names come from your local proxy; direct connections show addresses only. Refreshes every 5 seconds. Contents are never read and destinations are never saved. Tracing sends requests to the internet."))
+            Text(tr("线越粗，流量越大。经代理的站点名由本机代理提供，直连只能看到地址。每 5 秒刷新，不读取内容。探测会向外网发送请求。",
+                    "Thicker lines carry more traffic. Site names come from your local proxy; direct connections show addresses only. Refreshes every 5 seconds. Contents are never read. Tracing sends requests to the internet."))
                 .font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -198,18 +207,20 @@ struct RouteMap: View {
         init(width: CGFloat, height: CGFloat, map: NetworkMap) {
             self.width = width
             self.height = height
-            mac = width * 0.43
-            inner = width * 0.6
+            let path = map.showsPath
+            mac = width * (path ? 0.41 : 0.49)
+            inner = path ? width * 0.575 : mac
             middle = (height + 24) / 2
-            appEnd = width * 0.235
+            appEnd = width * (path ? 0.23 : 0.26)
             // 放在应用行的上沿，线都从下方汇入，不会穿过站名。
-            proxy = CGPoint(x: width * 0.34, y: RouteMap.top + RouteMap.row / 2 + 19)
+            proxy = CGPoint(x: width * (path ? 0.325 : 0.385), y: RouteMap.top + RouteMap.row / 2 + 19)
             var stops: [Stop] = []
             if let node = map[map.primaryLink] { stops.append(Stop(node: node, x: mac + Self.gap / 2, above: false)) }
             let upstream = map[NetworkMap.upstream], start = mac + Self.gap, room = inner - start
-            if let node = map[NetworkMap.gateway] { stops.append(Stop(node: node, x: start + room * (upstream == nil ? 0.58 : 0.42), above: true)) }
+            if path, let node = map[NetworkMap.gateway] { stops.append(Stop(node: node, x: start + room * (upstream == nil ? 0.58 : 0.42), above: true)) }
             if let node = upstream { stops.append(Stop(node: node, x: start + room * 0.84, above: false)) }
-            var fork = inner + 10
+            // 收起时给网卡的站名留出位置。
+            var fork = inner + (path ? 10 : 42)
             if let node = map[NetworkMap.carrier] {
                 fork = inner + 24
                 stops.append(Stop(node: node, x: fork, above: true))
@@ -242,7 +253,7 @@ struct RouteMap: View {
         let gap = Layout.gap, bottom = map.branches.isEmpty ? ModaRadius.panel : 4
         return ZStack(alignment: .topLeading) {
             zone(x: 0, width: layout.mac, height: layout.height, fill: ModaTheme.card, radii: .init(topLeading: ModaRadius.panel, bottomLeading: bottom, bottomTrailing: 4, topTrailing: 4))
-            zone(x: layout.mac + gap, width: layout.inner - layout.mac - gap, height: layout.height, fill: ModaTheme.well, radii: .init(topLeading: 4, bottomLeading: 4, bottomTrailing: 4, topTrailing: 4))
+            if map.showsPath { zone(x: layout.mac + gap, width: layout.inner - layout.mac - gap, height: layout.height, fill: ModaTheme.well, radii: .init(topLeading: 4, bottomLeading: 4, bottomTrailing: 4, topTrailing: 4)) }
             zone(x: layout.inner + gap, width: layout.width - layout.inner - gap, height: layout.height, fill: ModaTheme.card, radii: .init(topLeading: 4, bottomLeading: 4, bottomTrailing: bottom, topTrailing: ModaRadius.panel))
             if let host = map[NetworkMap.host] {
                 Button { selected = host.id } label: {
@@ -257,7 +268,7 @@ struct RouteMap: View {
                 .modifier(NodePopover(node: host, selected: $selected, detail: detail))
                 .offset(x: 12, y: 11)
             }
-            Text(tr("内网", "Private")).offset(x: layout.mac + gap + 12, y: 11)
+            if map.showsPath { Text(tr("内网", "Private")).offset(x: layout.mac + gap + 12, y: 11) }
             Text(tr("目标站点", "Destinations")).offset(x: layout.inner + gap + 12, y: 11)
         }
         .font(ModaTypography.caption.weight(.semibold)).foregroundStyle(ModaTheme.quiet)
@@ -351,6 +362,7 @@ struct RouteMap: View {
         let named = site.kind == .named
         return Button { selected = site.id } label: {
             HStack(spacing: 5) {
+                SiteFlags(codes: site.codes)
                 Text(verbatim: site.name)
                     .font(named ? ModaTypography.caption.weight(.medium) : .system(size: 11).monospacedDigit())
                     .foregroundStyle(named && site.traffic.total >= 1 ? ModaTheme.ink : ModaTheme.quiet)
@@ -512,6 +524,7 @@ struct NetworkNodeDetail: View {
         let apps = apps, limit = 8, isApp = node.id.hasPrefix("app.") && apps.count == 1
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
+                if !node.codes.isEmpty { FlagStack(codes: node.codes, size: 16, limit: 6).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 3 } }
                 Text(verbatim: node.title).font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 8)
                 if isApp {
@@ -525,6 +538,7 @@ struct NetworkNodeDetail: View {
                     if let title = node.factsTitle { heading(title) }
                     ForEach(Array(node.facts.prefix(allFacts ? .max : limit).enumerated()), id: \.offset) { _, fact in
                         HStack(spacing: 10) {
+                            if !fact.codes.isEmpty { FlagStack(codes: fact.codes, limit: 6) }
                             Text(verbatim: fact.title).foregroundStyle(node.factsTitle == nil ? ModaTheme.quiet : ModaTheme.ink)
                             Spacer(minLength: 0)
                             Text(verbatim: fact.value).monospacedDigit().textSelection(.enabled)
@@ -589,6 +603,7 @@ struct NetworkNodeDetail: View {
             let first = group.list[0], site = network.topology.site(of: first), viaProxy = network.topology.zone(of: first) == .proxy
             HStack(spacing: 6) {
                 Circle().fill(viaProxy && site?.isDirect != true ? NetworkTint.proxied : NetworkTint.direct).frame(width: 5, height: 5).accessibilityHidden(true)
+                SiteFlags(codes: group.list.reduce(into: []) { result, item in network.codes(of: item).forEach { if !result.contains($0) { result.append($0) } } }, size: 13)
                 Text(verbatim: site?.host ?? (viaProxy ? tr("未识别的站点", "Unidentified site") : first.remote.address?.text ?? "*"))
                     .foregroundStyle(site == nil ? ModaTheme.quiet : ModaTheme.ink)
                     .textSelection(.enabled).lineLimit(1).truncationMode(.middle)
@@ -599,6 +614,33 @@ struct NetworkNodeDetail: View {
             }
             .font(.system(size: 11).monospacedDigit()).foregroundStyle(ModaTheme.quiet).frame(minHeight: 21)
         }
+    }
+}
+
+/// 不知道在哪里时用淡色地球占位，各行的名称仍然对齐。
+struct SiteFlags: View {
+    let codes: [String]
+    var size: CGFloat = 14
+    var isPrivate = false
+
+    var body: some View {
+        if codes.isEmpty {
+            Image(systemName: isPrivate ? "house" : "globe").font(.system(size: size * 0.8)).foregroundStyle(ModaTheme.textTertiary.opacity(0.6)).frame(width: size, height: size)
+                .help(isPrivate ? tr("内网地址", "Private address") : tr("所在地未知", "Location unknown")).accessibilityHidden(true)
+        } else {
+            FlagStack(codes: codes, size: size)
+        }
+    }
+}
+
+/// 开启前说明会发出什么。
+struct LocateSitesPrompt: View {
+    @ObservedObject var network: NetworkMonitor
+
+    var body: some View {
+        ModaInlineBanner(tone: .info, message: tr("经代理的域名要查询后才能显示国旗。查询经你的代理发给 Cloudflare DNS（1.1.1.1），只含域名。",
+                                                  "Flags for proxied sites need a DNS lookup. Host names are sent through your proxy to Cloudflare DNS (1.1.1.1)."),
+                         actionTitle: tr("显示国旗", "Show flags"), onAction: { network.locatesSites = true })
     }
 }
 

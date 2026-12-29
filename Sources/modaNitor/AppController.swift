@@ -62,7 +62,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     let loginItem = LoginItemController()
     @Published var writeFocus: WriteTarget?
     private(set) var diskOpenID = UUID()
-    let network = NetworkMonitor()
+    let network: NetworkMonitor
     @Published var networkTab = NetworkTab.traffic
     @Published var page: Page = .usage {
         didSet {
@@ -96,13 +96,14 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     private var terminating = false
     private var lastMenuBarPresentation: MenuBarReadout.Presentation?
 
-    init(monitor: Monitor, defaults: UserDefaults = .standard, notifications: Notifications? = nil) {
+    init(monitor: Monitor, defaults: UserDefaults = .standard, notifications: Notifications? = nil, network: NetworkMonitor? = nil) {
+        self.network = network ?? NetworkMonitor()
         self.monitor = monitor
         self.defaults = defaults
         self.notifications = notifications ?? Notifications(defaults: defaults)
         self.showMenuBarReadout = defaults.bool(forKey: MenuBarReadout.defaultsKey)
         super.init()
-        network.monitor = monitor
+        self.network.monitor = monitor
         monitor.onDiskInterval = { [weak self] interval, snapshot in
             self?.notifications.updateWrites(interval, in: snapshot)
         }

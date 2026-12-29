@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import SystemConfiguration
 
 struct IPAddress: Hashable, Sendable {
@@ -245,13 +246,34 @@ enum NetworkReader {
         return result
     }
 
-    static func links() -> [NetworkLink] {
+    private static let knownTitles = OSAllocatedUnfairLock<(names: [String], titles: [String: (title: String, isWiFi: Bool)])>(initialState: ([], [:]))
+
+    /// 网卡名称查询较慢，网卡没有增减就沿用。
+    private static func titles() -> [String: (title: String, isWiFi: Bool)] {
+        var names: [String] = []
+        if let list = if_nameindex() {
+            var item = list
+            while let name = item.pointee.if_name { names.append(String(cString: name)); item += 1 }
+            if_freenameindex(list)
+        }
+        if let known = knownTitles.withLock({ $0.names == names && !names.isEmpty ? $0.titles : nil }) { return known }
+        let found = readTitles()
+        knownTitles.withLock { $0 = (names, found) }
+        return found
+    }
+
+    private static func readTitles() -> [String: (title: String, isWiFi: Bool)] {
         var titles: [String: (title: String, isWiFi: Bool)] = [:]
         for item in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
             guard let name = SCNetworkInterfaceGetBSDName(item) as String? else { continue }
             titles[name] = (SCNetworkInterfaceGetLocalizedDisplayName(item) as String? ?? name,
                             SCNetworkInterfaceGetInterfaceType(item) == kSCNetworkInterfaceTypeIEEE80211)
         }
+        return titles
+    }
+
+    static func links() -> [NetworkLink] {
+        let titles = titles()
         var head: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&head) == 0 else { return [] }
         defer { freeifaddrs(head) }

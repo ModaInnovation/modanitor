@@ -58,8 +58,8 @@ struct TrafficView: View {
         } else {
             ProgressView().controlSize(.small).frame(maxWidth: .infinity)
         }
-        Text(tr("整机取自网卡计数。经代理的流量同时记在应用和代理程序名下，各应用相加会超过整机。本机程序之间的通信不计入。每分钟存入本机，保留 30 天，不保存连接地址。",
-                "This Mac’s total comes from the network interfaces. Proxied traffic counts for both the app and the proxy, so apps can add up to more. Traffic between programs on this Mac is excluded. Totals are saved locally every minute for 30 days, without addresses."))
+        Text(tr("整机取自网卡计数。经代理的流量同时记在应用和代理程序名下，各应用相加会超过整机。本机程序之间的通信不计入。应用流量每分钟、站点流量每小时存入本机，保留 30 天，可在「历史」中清空。",
+                "This Mac’s total comes from the network interfaces. Proxied traffic counts for both the app and the proxy, so apps can add up to more. Traffic between programs on this Mac is excluded. App totals are saved every minute and site totals every hour, on this Mac only, for 30 days. Clear them in History."))
             .font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet).fixedSize(horizontal: false, vertical: true)
     }
 
@@ -155,6 +155,7 @@ struct TrafficView: View {
             }
             .font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet).frame(minHeight: 28)
         }
+        if open { AppSites(monitor: monitor, clock: clock, app: app.id, range: range) }
         if open, live {
             Button(tr("查看连接", "Show connections")) { showConnections(app.name) }
                 .buttonStyle(ActionStyle(size: .small)).padding(.leading, 40).padding(.vertical, 5)
@@ -205,6 +206,40 @@ private struct ShareBar: View {
     }
 }
 
+/// 展开应用后列出它访问的站点。
+struct AppSites: View {
+    @ObservedObject var monitor: Monitor
+    @ObservedObject var clock: HistoryClock
+    let app: String
+    let range: HistoryRange
+    @ViewState private var sites: [SiteUsage] = []
+    @ViewState private var showAll = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(sites.prefix(showAll ? 200 : 8)) { item in
+                HStack(spacing: 5) {
+                    SiteFlags(codes: item.codes, isPrivate: IPAddress(item.site).map { $0.isPrivate || $0.isLinkLocal || $0.isMulticast } ?? false)
+                    Text(verbatim: item.site.isEmpty ? tr("未识别的站点", "Unidentified sites") : item.site).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(IPAddress(item.site) == nil && !item.site.isEmpty ? ModaTheme.ink : ModaTheme.quiet)
+                    Circle().fill(item.proxied ? NetworkTint.proxied : NetworkTint.direct).frame(width: 5, height: 5)
+                        .help(item.proxied ? tr("经代理", "Via proxy") : tr("直连", "Direct"))
+                    Spacer(minLength: 0)
+                    AmountText(value: item.bytes.read, rate: false, tint: ModaTheme.ink, width: 71)
+                    AmountText(value: item.bytes.written, rate: false, tint: ModaTheme.ink, width: 71)
+                }
+                .font(ModaTypography.caption).padding(.leading, 40).frame(minHeight: 26)
+            }
+            if sites.count > 8 { ShowAllButton(showAll: $showAll, limit: 8, total: min(sites.count, 200)) }
+        }
+        .task(id: "\(app) \(range.rawValue) \(clock.savedMinute)") {
+            let now = Date(), since = range == .live ? Calendar.current.startOfDay(for: now) : now - range.seconds
+            let next = await monitor.siteUsage(app: app, since: since, until: now + 60)
+            if !Task.isCancelled { sites = next }
+        }
+    }
+}
+
 // MARK: - 连接
 
 /// 连接明细里的一行。
@@ -217,6 +252,7 @@ struct ConnectionRow: Identifiable {
     let zone: NetworkZone
     let viaProxyApp: Bool
     let site: ProxySite?
+    let codes: [String]
     let rate: Traffic
 
     var id: NetworkConnection.Key { connection.key }
@@ -247,21 +283,22 @@ struct ConnectionRow: Identifiable {
     }
 
     /// 只列有对端的连接。监听端口在拓扑的「这台 Mac」里看。
-    static func all(in topology: NetworkTopology, owners: [pid_t: String], names: [String: String], rate: (NetworkConnection) -> Traffic) -> [Self] {
+    static func all(in topology: NetworkTopology, owners: [pid_t: String], names: [String: String],
+                    codes: (NetworkConnection) -> [String] = { _ in [] }, rate: (NetworkConnection) -> Traffic) -> [Self] {
         let proxies = topology.proxyPIDs
         var seen = Set<NetworkConnection.Key>()
         return topology.connections.compactMap { item in
             guard let zone = topology.zone(of: item), seen.insert(item.key).inserted else { return nil }
             let app = owners[item.pid] ?? item.process
             return Self(connection: item, app: app, name: names[app] ?? Usage.baseName(app), zone: zone, viaProxyApp: proxies.contains(item.pid),
-                        site: zone == .proxy ? topology.site(of: item) : nil, rate: rate(item))
+                        site: zone == .proxy ? topology.site(of: item) : nil, codes: codes(item), rate: rate(item))
         }
     }
 
     func matches(_ query: String) -> Bool {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return true }
-        if [name, Usage.baseName(app), connection.process, address, "\(address):\(port.map(String.init) ?? "*")", route]
+        if ([name, Usage.baseName(app), connection.process, address, "\(address):\(port.map(String.init) ?? "*")", route] + codes + codes.map(CountryDatabase.name))
             .contains(where: { $0.localizedStandardContains(query) }) { return true }
         return [port, connection.remote.port, connection.local.port, Int(connection.pid)].contains(Int(query) ?? -1)
     }
@@ -311,15 +348,16 @@ struct ConnectionsView: View {
     private static let limit = 50, outside = "", everything = "*"
 
     var body: some View {
-        let all = ConnectionRow.all(in: network.topology, owners: network.owners, names: monitor.appNames, rate: network.rate)
+        let all = ConnectionRow.all(in: network.topology, owners: network.owners, names: monitor.appNames, codes: network.codes, rate: network.rate)
         let routes = Set(all.map(\.route)).sorted()
         let rows = ConnectionRow.sorted(all.filter(shown).filter { $0.matches(query) }, by: sort, pinned: pinned)
         HStack {
             ModaMenuPicker(tr("去向", "Route"), selection: $route, options: [Self.outside, Self.everything] + routes) {
                 $0 == Self.outside ? tr("联网连接", "Network only") : $0 == Self.everything ? tr("全部连接", "All connections") : $0
             }
-            SearchField(text: $query, prompt: tr("搜索应用、地址或端口", "Search apps, addresses or ports"))
+            SearchField(text: $query, prompt: tr("搜索应用、站点、国家或端口", "Search apps, sites, countries or ports"))
         }
+        if !network.locatesSites, !network.unlocated.isEmpty { LocateSitesPrompt(network: network) }
         if network.connectionsUnavailable {
             ModaInlineBanner(tone: .warning, message: tr("暂时读不到连接，30 秒后自动重试。", "Connections are unavailable. Retrying in 30 seconds."))
         }
@@ -331,7 +369,7 @@ struct ConnectionsView: View {
             } else {
                 HStack(spacing: 8) {
                     sortHeader(tr("应用", "App"), .app, $sort, width: nil, alignment: .leading)
-                    sortHeader(tr("目标", "Destination"), .address, $sort, width: 136, alignment: .leading)
+                    sortHeader(tr("目标", "Destination"), .address, $sort, width: 146, alignment: .leading)
                     sortHeader(tr("端口", "Port"), .port, $sort, width: 42)
                     sortHeader(tr("去向", "Route"), .route, $sort, width: 56, alignment: .leading)
                     sortHeader(tr("下载", "Down/s"), .down, $sort, width: 58)
@@ -377,8 +415,11 @@ struct ConnectionsView: View {
                     Text(verbatim: row.name).fontWeight(.medium).lineLimit(1).truncationMode(.tail)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Text(verbatim: row.address).foregroundStyle(row.site == nil ? ModaTheme.quiet : ModaTheme.ink)
-                    .lineLimit(1).truncationMode(.middle).frame(width: 136, alignment: .leading)
+                HStack(spacing: 5) {
+                    SiteFlags(codes: row.codes, isPrivate: ![.proxy, .internet].contains(row.zone))
+                    Text(verbatim: row.address).foregroundStyle(row.site == nil ? ModaTheme.quiet : ModaTheme.ink).lineLimit(1).truncationMode(.middle)
+                }
+                .frame(width: 146, alignment: .leading)
                 Text(verbatim: row.port.map(String.init) ?? "—").foregroundStyle(ModaTheme.textTertiary).frame(width: 42, alignment: .trailing)
                 Text(verbatim: row.route).foregroundStyle(row.tint).lineLimit(1).minimumScaleFactor(0.85).frame(width: 56, alignment: .leading)
                 AmountText(value: row.rate.down, rate: true, tint: NetworkTint.down, width: 58)
