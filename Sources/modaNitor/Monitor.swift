@@ -582,7 +582,7 @@ final class Monitor: ObservableObject {
         maximumCapacity = await Task.detached(priority: .utility) { Power.maximumCapacity() }.value
     }
 
-    // MARK: - 「这是我要的」
+    // MARK: - 关闭和恢复提醒
 
     func dismiss(_ id: String) { setDismissed(dismissed.union([id])) }
     func restoreDismissed() { setDismissed([]) }

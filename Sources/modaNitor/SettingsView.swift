@@ -140,8 +140,9 @@ struct GeneralPage: View {
             }
             if !monitor.dismissed.isEmpty {
                 ModaSettingsDivider()
-                ModaSettingRow(tr("已忽略 \(monitor.dismissed.count) 项提醒", "\(monitor.dismissed.count) dismissed")) {
-                    Button(tr("恢复提醒", "Restore")) { monitor.restoreDismissed() }.buttonStyle(ActionStyle(size: .small))
+                let count = monitor.dismissed.count
+                ModaSettingRow(tr("已关闭 \(count) 项提醒", count == 1 ? "1 muted alert" : "\(count) muted alerts")) {
+                    Button(tr("恢复提醒", "Restore alerts")) { monitor.restoreDismissed() }.buttonStyle(ActionStyle(size: .small))
                 }
             }
         }

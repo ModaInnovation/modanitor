@@ -31,7 +31,7 @@
 
 ---
 
-**modaNitor** is a native Swift/SwiftUI macOS diagnostic utility and free, open-source **iStat Menus alternative** built for Apple Silicon Macs. Instead of showing dozens of raw sensor readings, it starts with a one-line verdict in your menu bar, surfaces the cause behind slowdowns, sustained disk writes, sleep blockers, and charger shortfalls, tracks 30-day per-drive SSD health, and lets you act directly or mark expected behavior as intended.
+**modaNitor** is a native Swift/SwiftUI macOS diagnostic utility and free, open-source **iStat Menus alternative** built for Apple Silicon Macs. Instead of showing dozens of raw sensor readings, it starts with a one-line verdict in your menu bar, surfaces the cause behind slowdowns, sustained disk writes, sleep blockers, and charger shortfalls, tracks 30-day per-drive SSD health, and lets you act directly or mute individual alerts.
 
 ## Why modaNitor
 
@@ -48,7 +48,7 @@ Traditional Mac system monitors show CPU, memory, and battery charts well, but l
 ### Menu Bar Verdict & Live Telemetry Popover
 
 - **Minimal menu bar footprint**: Shows a compact template pulse icon that switches to **Slow** during an active slowdown. Enable **Menu bar live readout** in **Settings → General** to display a compact `CPU% · Memory GB` readout beside the icon while healthy without crowding notched MacBook menu bars.
-- **Actionable findings**: Click the menu bar icon for a plain-language status verdict and findings list. Each finding offers direct **Quit** (normal termination, never force-quit), **Details** to jump to the relevant page, or **This is intended** to mute expected alerts (restorable in **General**).
+- **Actionable findings**: Click the menu bar icon to check your Mac’s status. Choose **Details** to open the relevant page. Where available, **Quit** asks the app to quit normally, and **Mute alert** turns off that specific alert. You can restore muted alerts in **General**.
 - **Live telemetry cards & top apps**: View live **CPU** (% busy and core count), **Memory** (used memory, swap, and memory pressure), **Power** (battery state and system watts, or wall power on desktop Macs), and **Thermal** state (Nominal, Fair, Serious, Critical), followed by the **Top Active Apps** ranked by combined CPU and memory share.
 
 ### Slowdown Detection & History
@@ -85,7 +85,7 @@ Traditional Mac system monitors show CPU, memory, and battery charts well, but l
 ### Adaptive Sampling & Opt-In Notifications
 
 - **Low overhead**: Polls every **3 seconds** while the popover or window is open and drops to **10 seconds** in the background (with a 2-second coalescing tolerance). Estimated readings for system/other-user processes run only while the UI is open or a slowdown is active (throttled to at most once every 30 seconds), avoiding idle `ps` forks.
-- **Opt-in macOS alerts**: System notifications are off by default. Enable **Slowdown alerts** (in **General**, rate-limited to once every 10 minutes), **Sleep blocker alerts** (in **Sleep**, after 1 hour, once per blocker until cleared, respecting "This is intended"), or **Sustained write alerts** (in **Disk activity** or **General**, customizable rate and duration with per-app mute/restore). Verify delivery with **Send Test Notification** in **General**, and click any alert to jump straight to the relevant page.
+- **Opt-in macOS alerts**: System notifications are off by default. Enable **Slowdown alerts** (in **General**, rate-limited to once every 10 minutes), **Sleep blocker alerts** (in **Sleep**, after 1 hour, once per blocker until cleared, excluding apps with muted sleep alerts), or **Sustained write alerts** (in **Disk activity** or **General**, customizable rate and duration with per-app mute/restore). Verify delivery with **Send Test Notification** in **General**, and click any alert to jump straight to the relevant page.
 
 ## Comparison
 

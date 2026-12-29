@@ -17,7 +17,7 @@ struct Finding: Identifiable, Equatable {
     enum Level { case bad, warning, info }
     enum Target: Equatable { case app(String), sleep, power }
 
-    /// 同时用来记住「这是我要的」，所以必须在多次启动之间保持不变。
+    /// 用于记录用户关闭的提醒，重启后必须保持一致。
     let id: String
     let level: Level
     let title: String
