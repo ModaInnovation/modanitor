@@ -268,6 +268,12 @@ final class LiveTests: XCTestCase {
         let controller = AppController(monitor: monitor)
         controller.expandedApp = snapshot.apps.max { $0.vmMemory < $1.vmMemory }?.id
         controller.expandedHistory = "/Applications/Docker.app"
+        await controller.network.refresh()
+        try await Task.sleep(for: .seconds(2))
+        await controller.network.refresh()
+        if ProcessInfo.processInfo.environment["MODANITOR_PROBE"] != nil {
+            await controller.network.probeOutside()
+        }
         let actions = AppActions(openPage: { _ in }, openTarget: { _ in }, quit: { _ in })
         for (language, dark) in [(ModaLanguage.chinese, false), (.english, true)] {
             ModaLocale.shared.preference = language
@@ -275,6 +281,13 @@ final class LiveTests: XCTestCase {
             for page in Page.allCases {
                 controller.page = page
                 try await render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 640), dark, "\(directory)/\(page.rawValue)-\(suffix).png")
+            }
+            controller.page = .network
+            try await render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 760), dark, "\(directory)/network-full-\(suffix).png")
+            for id in [NetworkMap.host, NetworkMap.proxy, NetworkMap.carrier] {
+                guard let node = controller.network.map?.nodes.first(where: { $0.id == id }) else { continue }
+                let detail = NetworkNodeDetail(node: node, monitor: monitor, network: controller.network).padding(14).frame(width: 440).background(ModaTheme.canvas)
+                try await render(detail, nil, dark, "\(directory)/network-\(id)-\(suffix).png")
             }
             controller.query = "docker"
             for page in [Page.usage, .history] {

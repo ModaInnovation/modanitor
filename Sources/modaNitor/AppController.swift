@@ -62,6 +62,7 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
     let loginItem = LoginItemController()
     @Published var writeFocus: WriteTarget?
     private(set) var diskOpenID = UUID()
+    let network = NetworkMonitor()
     @Published var page: Page = .usage {
         didSet {
             if page != .disk {
