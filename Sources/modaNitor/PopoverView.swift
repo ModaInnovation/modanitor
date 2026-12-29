@@ -52,10 +52,11 @@ enum PopoverTelemetry {
 struct PopoverView: View {
     @ObservedObject var monitor: Monitor
     let actions: AppActions
+    var maxHeight: CGFloat?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let report = monitor.report {
+            if let report = monitor.report, let snapshot = monitor.snapshot {
                 let statusColor: Color = report.slow != nil ? ModaTheme.danger : report.findings.isEmpty ? ModaTheme.success : ModaTheme.warning
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 7) {
@@ -65,16 +66,23 @@ struct PopoverView: View {
                     Text(report.detail).font(ModaTypography.caption).foregroundStyle(ModaTheme.quiet)
                 }
                 .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16).padding(.vertical, 13)
-                ForEach(report.findings) { finding in
-                    ModaSettingsDivider()
-                    FindingRow(finding: finding, monitor: monitor, running: monitor.runningApplications, actions: actions)
+                ModaSettingsDivider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(report.findings) { finding in
+                            FindingRow(finding: finding, monitor: monitor, running: monitor.runningApplications, actions: actions)
+                            ModaSettingsDivider()
+                        }
+                        LiveMetricsSection(snapshot: snapshot)
+                        let top = PopoverTelemetry.topApps(from: snapshot)
+                        if !top.isEmpty {
+                            ModaSettingsDivider()
+                            TopAppsSection(apps: top, actions: actions)
+                        }
+                    }
                 }
-                if let snapshot = monitor.snapshot {
-                    ModaSettingsDivider()
-                    LiveMetricsSection(snapshot: snapshot)
-                    let top = PopoverTelemetry.topApps(from: snapshot)
-                    if !top.isEmpty { ModaSettingsDivider(); TopAppsSection(apps: top, actions: actions) }
-                }
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicatorsFlash(onAppear: true)
             } else {
                 Text(tr("正在检查…", "Checking…")).foregroundStyle(ModaTheme.quiet).padding(16)
             }
@@ -87,7 +95,9 @@ struct PopoverView: View {
             }
             .padding(.leading, 10).padding(.trailing, 14).padding(.vertical, 8)
         }
-        .frame(width: 340, alignment: .leading).foregroundStyle(ModaTheme.ink)
+        .frame(width: 340, alignment: .leading)
+        .frame(maxHeight: maxHeight, alignment: .top)
+        .foregroundStyle(ModaTheme.ink)
     }
 }
 

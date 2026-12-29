@@ -132,6 +132,52 @@ final class LiveTests: XCTestCase {
         }
     }
 
+    @MainActor func testPopoverFitsManyFindingsAndShrinksAfterDismissal() async throws {
+        let suite = "modaNitorTests.\(UUID().uuidString)", defaults = UserDefaults(suiteName: suite)!
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: folder) }
+        let monitor = Monitor(
+            defaults: defaults, logURL: folder.appendingPathComponent("log.json"),
+            historyURL: folder.appendingPathComponent("history.sqlite"), workspaceNotificationCenter: NotificationCenter()
+        ) { _, _, _, _, now in
+            let processes = (10...13).map { process(pid_t($0), "/opt/App\($0)", uid: getuid()) }
+            let raw = sample(processes)
+            let usage = Usage.group(raw, since: nil, arguments: { _ in [] })
+            let blockers = processes.map { SleepBlocker(pid: $0.pid, since: now - 7200, reason: "") }
+            return (raw, snapshot(usage.apps, owners: usage.ownerByPID, blockers: blockers), false)
+        }
+        await monitor.tick()
+        await monitor.tick()
+        let findings = try XCTUnwrap(monitor.report?.findings)
+        XCTAssertEqual(findings.count, 4)
+        let actions = AppActions(openPage: { _ in }, openTarget: { _ in }, quit: { _ in })
+        let host = NSHostingController(rootView: PopoverView(monitor: monitor, actions: actions, maxHeight: 560).appLocale())
+        host.sizingOptions = .preferredContentSize
+        XCTAssertEqual(host.view.fittingSize, CGSize(width: 340, height: 560))
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.setContentSize(host.view.fittingSize)
+        host.view.layoutSubtreeIfNeeded()
+
+        func scrollView(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            return view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+        }
+        let scroll = try XCTUnwrap(scrollView(in: host.view))
+        let document = try XCTUnwrap(scroll.documentView)
+        XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
+        XCTAssertGreaterThan(document.bounds.height, scroll.documentVisibleRect.height)
+        document.scrollToVisible(CGRect(x: 0, y: document.bounds.maxY - 1, width: 1, height: 1))
+        XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1)
+
+        for finding in findings { monitor.dismiss(finding.id) }
+        for _ in 0..<20 where host.view.fittingSize.height >= 560 {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertLessThan(host.view.fittingSize.height, 560)
+    }
+
     @MainActor func testPopoverOpensAndCloses() async throws {
         _ = NSApplication.shared
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
