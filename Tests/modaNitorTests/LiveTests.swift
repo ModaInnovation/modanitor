@@ -198,6 +198,42 @@ final class LiveTests: XCTestCase {
         XCTAssertFalse(monitor.isWatched)
     }
 
+    /// 菜单栏的深浅由系统和壁纸决定，弹窗底色要跟应用自己的外观，否则浅色模式的深色文字落在深色底上会看不清。
+    @MainActor func testPopoverFollowsAppAppearanceInsteadOfMenuBar() async throws {
+        let app = NSApplication.shared, preference = ModaAppearancePreference.shared, original = preference.mode
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { preference.mode = original; try? FileManager.default.removeItem(at: folder) }
+        let monitor = Monitor(defaults: UserDefaults(suiteName: "modaNitorTests.popover")!, logURL: folder.appendingPathComponent("log.json"),
+                              historyURL: folder.appendingPathComponent("history.sqlite"))
+        await monitor.tick()
+        await monitor.tick()
+        for (mode, menuBar) in [(ModaAppearanceMode.light, NSAppearance.Name.darkAqua), (.dark, .aqua)] {
+            preference.mode = mode
+            let controller = AppController(monitor: monitor)
+            let window = NSWindow(contentRect: CGRect(x: 600, y: 900, width: 40, height: 24), styleMask: .borderless, backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: menuBar)
+            window.isReleasedWhenClosed = false
+            let button = NSButton(frame: CGRect(x: 0, y: 0, width: 40, height: 24))
+            window.contentView?.addSubview(button)
+            window.orderFrontRegardless()
+            defer { window.close() }
+            let existing = Set(app.windows.map(ObjectIdentifier.init))
+            controller.togglePopover(button)
+            let panel = try XCTUnwrap(app.windows.first { !existing.contains(ObjectIdentifier($0)) && $0.isVisible })
+            XCTAssertEqual(panel.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]), mode.nsAppearanceName)
+            try await Task.sleep(for: .milliseconds(500))
+            let content = try XCTUnwrap(panel.contentViewController?.view ?? panel.contentView)
+            let bitmap = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            // 左边距中部没有文字和控件，只有底色。
+            let base = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 50, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.sRGB))
+            XCTAssertEqual(base.alphaComponent, 1, accuracy: 0.01)
+            if mode == .light { XCTAssertGreaterThan(base.brightnessComponent, 0.9) } else { XCTAssertLessThan(base.brightnessComponent, 0.2) }
+            controller.togglePopover(button)
+            for _ in 0..<20 where monitor.isWatched { try await Task.sleep(for: .milliseconds(100)) }
+        }
+    }
+
     /// 截图供人工检查：MODANITOR_RENDER=<目录> swift test --filter testRenderPages
     @MainActor func testRenderPages() async throws {
         guard let directory = ProcessInfo.processInfo.environment["MODANITOR_RENDER"] else { throw XCTSkip("未指定截图目录") }

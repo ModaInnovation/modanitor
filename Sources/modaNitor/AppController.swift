@@ -207,6 +207,9 @@ final class AppController: NSObject, ObservableObject, NSApplicationDelegate, NS
         if let popover, popover.isShown { return popover.performClose(sender) }
         let next = NSPopover()
         next.behavior = .transient
+        // 不指定时会沿用菜单栏的深浅，与内容配色对不上。内容铺满到箭头，由 PopoverView 画不透明底色。
+        next.appearance = NSApp.effectiveAppearance
+        next.hasFullSizeContent = true
         next.delegate = self
         let host = NSHostingController(rootView: PopoverView(monitor: monitor, actions: AppActions(
             openPage: { [weak self] in self?.open($0) },
