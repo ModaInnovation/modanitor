@@ -1,7 +1,13 @@
 import Foundation
 
+protocol UsageReading: Identifiable where ID == String {
+    var memory: UInt64 { get }
+    var cores: Double { get }
+}
+
 /// 应用里同名进程的合计。
-struct ProcessUsage: Equatable, Sendable {
+struct ProcessUsage: UsageReading, Equatable, Sendable {
+    var id: String { name }
     let name: String
     let count: Int
     let memory: UInt64
@@ -9,7 +15,7 @@ struct ProcessUsage: Equatable, Sendable {
 }
 
 /// 归到同一个应用名下的全部进程。
-struct AppUsage: Identifiable, Equatable, Sendable {
+struct AppUsage: UsageReading, Equatable, Sendable {
     /// 最外层 .app 的路径，没有 .app 时是可执行文件路径。
     let id: String
     let name: String
@@ -27,6 +33,36 @@ struct AppUsage: Identifiable, Equatable, Sendable {
     let processes: [ProcessUsage]
     let isSystem: Bool
     let estimated: Bool
+}
+
+struct UsageSort: Equatable {
+    let byCPU: Bool
+    /// 空值表示按上次选择的指标从高到低显示，尚未显式点选表头。
+    var ascending: Bool?
+
+    func next(byCPU: Bool) -> Self {
+        guard self.byCPU == byCPU, let ascending else { return Self(byCPU: byCPU, ascending: false) }
+        return ascending ? Self(byCPU: false) : Self(byCPU: byCPU, ascending: true)
+    }
+
+    func precedes<Row: UsageReading>(_ a: Row, _ b: Row) -> Bool {
+        if byCPU, a.cores != b.cores {
+            return ascending == true ? a.cores < b.cores : a.cores > b.cores
+        }
+        if !byCPU, a.memory != b.memory {
+            return ascending == true ? a.memory < b.memory : a.memory > b.memory
+        }
+        // 同值时优先显示另一项占用较高的行，刷新后相同读数保持稳定。
+        if a.memory != b.memory { return a.memory > b.memory }
+        if a.cores != b.cores { return a.cores > b.cores }
+        return a.id < b.id
+    }
+
+    func share(of app: AppUsage, in sorted: [AppUsage]) -> Double {
+        guard let peak = ascending == true ? sorted.last : sorted.first else { return 0 }
+        if byCPU { return app.cores / max(peak.cores, 0.01) }
+        return Double(app.memory) / Double(max(peak.memory, 1))
+    }
 }
 
 enum ThermalLevel: Int, Equatable, Sendable {

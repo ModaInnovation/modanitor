@@ -106,6 +106,40 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(parsed.count, 2)
     }
 
+    func testUsageHeaderCyclesAndResetsOnColumnChange() {
+        let initial = UsageSort(byCPU: false)
+        for cpu in [true, false] {
+            let descending = initial.next(byCPU: cpu)
+            XCTAssertEqual(descending, UsageSort(byCPU: cpu, ascending: false))
+            let ascending = descending.next(byCPU: cpu)
+            XCTAssertEqual(ascending, UsageSort(byCPU: cpu, ascending: true))
+            XCTAssertEqual(ascending.next(byCPU: cpu), initial)
+            XCTAssertEqual(ascending.next(byCPU: !cpu), UsageSort(byCPU: !cpu, ascending: false))
+        }
+    }
+
+    func testUsageSortKeepsAppAndProcessOrderAndMeterScaleConsistent() throws {
+        let before = sample([process(10, "/opt/A"), process(11, "/opt/B"), process(12, "/opt/C")])
+        let after = sample([
+            process(10, "/opt/A", cpu: 1_000_000_000, memory: 4 * gigabyte),
+            process(11, "/opt/B", cpu: 2_000_000_000, memory: gigabyte),
+            process(12, "/opt/C", cpu: 1_000_000_000, memory: 4 * gigabyte)
+        ], at: 1)
+        let apps = Usage.group(after, since: before, arguments: { _ in [] }).apps
+        let processes = apps.flatMap(\.processes)
+        for cpu in [true, false] {
+            let expected = cpu ? ["B", "A", "C"] : ["A", "C", "B"]
+            let descending = UsageSort(byCPU: cpu)
+            XCTAssertEqual(apps.sorted(by: descending.precedes).map(\.name), expected)
+            let ascending = UsageSort(byCPU: cpu, ascending: true)
+            let sorted = apps.reversed().sorted(by: ascending.precedes)
+            XCTAssertEqual(sorted.map(\.name), cpu ? ["A", "C", "B"] : ["B", "A", "C"])
+            XCTAssertEqual(processes.sorted(by: ascending.precedes).map(\.name), sorted.map(\.name))
+            XCTAssertEqual(ascending.share(of: try XCTUnwrap(sorted.first), in: sorted), cpu ? 0.5 : 0.25)
+            XCTAssertEqual(ascending.share(of: try XCTUnwrap(sorted.last), in: sorted), 1)
+        }
+    }
+
     // MARK: 诊断
 
     private func app(_ path: String, memory: UInt64 = gigabyte, vmMemory: UInt64 = 0) -> AppUsage {
