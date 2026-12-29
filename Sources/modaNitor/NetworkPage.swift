@@ -216,7 +216,7 @@ struct RouteMap: View {
             }
             self.fork = fork
             // 有运营商站时多留一段，线不压住站名。
-            site = fork + (map[NetworkMap.carrier] == nil ? 44 : 58)
+            site = fork + (map[NetworkMap.carrier] == nil ? 44 : 52)
             self.stops = stops
             let hasProxy = map[NetworkMap.proxied] != nil
             proxiedWidth = hasProxy ? RouteMap.thickness(map[NetworkMap.proxied]?.traffic.total ?? 0) : 0
@@ -354,7 +354,7 @@ struct RouteMap: View {
                 Text(verbatim: site.name)
                     .font(named ? ModaTypography.caption.weight(.medium) : .system(size: 11).monospacedDigit())
                     .foregroundStyle(named && site.traffic.total >= 1 ? ModaTheme.ink : ModaTheme.quiet)
-                    .lineLimit(1).truncationMode(.middle)
+                    .lineLimit(1).minimumScaleFactor(0.8).truncationMode(.middle)
                 Spacer(minLength: 0)
                 // 谁在访问，流量最多的一个。
                 if site.kind != .others, let app = site.apps.first { AppIcon(id: app, size: 14) }
