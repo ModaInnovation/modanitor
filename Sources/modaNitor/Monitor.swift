@@ -109,6 +109,9 @@ final class Monitor: ObservableObject {
     private var logStorage: SlowdownLog
     private var accumulator = MinuteAccumulator()
     private(set) var disk = DiskActivity()
+    private(set) var traffic = DiskActivity()
+    /// 还没写盘的站点流量，每小时一组。
+    private var pendingSites: [DiskBucket] = []
     private(set) var ssd = SSDActivity()
     private var ssdConflicts: Set<String>?
     private var pendingSSDConflicts: Set<String> = []
@@ -117,6 +120,7 @@ final class Monitor: ObservableObject {
     private var historyWrite: Task<Void, Never>?
     private var pendingHistory: [HistoryBatch] = []
     private var restoredDay: Date?
+    private var restoredTrafficDay: Date?
     private var clearingHistory = false
     private var powerMinute = 0
     private var previous: RawSample?
@@ -204,12 +208,17 @@ final class Monitor: ObservableObject {
     private func resetOnPowerTransition(finishLog: Bool, restartLoop: Bool) {
         sampleGeneration &+= 1; previous = nil; psCache = nil
         disk.pause()
+        traffic.pause()
         ssd.pause()
         if finishLog, finishLogStorage() { saveLog() }
         if restartLoop, !stopped, loop != nil { start() }
     }
 
     var slow: SlowKind? { logStorage.current?.kind }
+
+    var appNames: [String: String] {
+        Dictionary((snapshot?.apps ?? []).map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+    }
 
     var report: Report? {
         snapshot.map { Diagnosis.report($0, slow: slow, dismissed: dismissed, performanceCores: performanceCores) }
@@ -258,17 +267,19 @@ final class Monitor: ObservableObject {
         // 不阻塞主线程，把尚未满一分钟的数据和卡顿记录交给后台刷盘并由调用方按需等待。
         guard firstStop else { return nil }
         let prior = historyWrite
-        guard accumulator.minute != nil || disk.pending != nil || ssd.hasPending || logWrite != nil || prior != nil else { return nil }
+        guard accumulator.minute != nil || disk.pending != nil || traffic.pending != nil || !pendingSites.isEmpty || ssd.hasPending || logWrite != nil || prior != nil else { return nil }
         historyWrite = Task {
             // 正在清空时，等删除事务确定提交或回滚后再接手剩余数据。
             await prior?.value
             let pending = accumulator.flush()
-            let pendingDisk = disk.flush()
+            let pendingDisk = disk.flush(), pendingTraffic = traffic.flush(), sites = pendingSites
+            pendingSites = []
             let drives = ssd.flush()
-            let date = pendingDisk?.date ?? drives.first?.date
+            let date = pendingDisk?.date ?? pendingTraffic?.date ?? sites.first?.date ?? drives.first?.date
             if let minute = pending?.minute ?? date.map({ Int($0.timeIntervalSince1970 / 60) }) {
                 pendingHistory.append(HistoryBatch(minute: minute, rows: pending?.rows ?? [:],
-                                                   disk: pendingDisk.map { [$0] } ?? [], drives: drives))
+                                                   disk: pendingDisk.map { [$0] } ?? [],
+                                                   network: pendingTraffic.map { [$0] } ?? [], sites: sites, drives: drives))
             }
             await persistHistory()
             await logWrite?.value
@@ -340,7 +351,7 @@ final class Monitor: ObservableObject {
             AppIconCache.shared.prewarm(iconPaths)
         }.value
         let day = Calendar.current.startOfDay(for: now)
-        var restored = restoredDay == day ? nil : await restoreDisk(since: day, now: now)
+        var restored = restoredDay == day ? nil : await restore(since: day, now: now, table: .disk)
         guard !Task.isCancelled, !stopped, generation == sampleGeneration else { return false }
         previous = raw
         previousDate = now
@@ -470,7 +481,11 @@ final class Monitor: ObservableObject {
         let batch = HistoryBatch(minute: finished?.minute ?? (disk.isEmpty && drives.isEmpty ? minute : minute - 1),
                                  rows: finished?.rows ?? [:], powerMinute: writePower ? minute : nil,
                                  power: writePower ? snapshot.power : nil, disk: disk, drives: drives)
-        // 写盘放到后台，避免这一分钟落盘拖住下一轮采样。
+        enqueue(batch)
+    }
+
+    /// 写盘放到后台，避免这一分钟落盘拖住下一轮采样。
+    private func enqueue(_ batch: HistoryBatch) {
         let prior = historyWrite
         historyWrite = Task {
             await prior?.value
@@ -479,10 +494,31 @@ final class Monitor: ObservableObject {
         }
     }
 
+    /// 网络流量有自己的采样节奏，与进程采样分开累计。
+    func recordTraffic(_ bucket: DiskBucket, sites: [DiskProcess: DiskBytes] = [:]) async {
+        guard !stopped, !clearingHistory else { return }
+        if !sites.isEmpty {
+            let hour = Date(timeIntervalSince1970: floor(bucket.date.timeIntervalSince1970 / 3600) * 3600)
+            if pendingSites.last?.date != hour { pendingSites.append(DiskBucket(date: hour)) }
+            pendingSites[pendingSites.count - 1].add(DiskBucket(date: hour, seconds: bucket.seconds, bytes: sites))
+        }
+        let generation = sampleGeneration
+        let day = Calendar.current.startOfDay(for: bucket.date)
+        var restored = restoredTrafficDay == day ? nil : await restore(since: day, now: bucket.date, table: .net)
+        guard !stopped, !clearingHistory, generation == sampleGeneration else { return }
+        if restored != nil { restoredTrafficDay = day }
+        if traffic.today.date != day, restored == nil { restored = DiskBucket(date: day) }
+        let finished = traffic.record(bucket, measured: [TrafficMeter.identity], restored: restored)
+        if let minute = finished.first.map({ Int($0.date.timeIntervalSince1970 / 60) }) {
+            enqueue(HistoryBatch(minute: minute, network: finished, sites: pendingSites))
+            pendingSites = []
+        }
+    }
+
     private func persistHistory() async {
         // 每次最多重试一次，后续随下一批或退出再试。连续失败六次的批次报告后淘汰。
         for _ in 0..<2 where !pendingHistory.isEmpty {
-            let saved = pendingHistory.last { !$0.rows.isEmpty || !$0.disk.isEmpty || !$0.drives.isEmpty }?.minute
+            let saved = pendingHistory.last { !$0.isEmpty }?.minute
             do {
                 let result = try await history.save(pendingHistory)
                 pendingHistory = result.pending
@@ -494,15 +530,15 @@ final class Monitor: ObservableObject {
         }
     }
 
-    private func restoreDisk(since day: Date, now: Date) async -> DiskBucket? {
+    private func restore(since day: Date, now: Date, table: ActivityTable) async -> DiskBucket? {
         // 先确定在途批次的提交结果，再用同一天未提交的增量补齐快照，包括本分钟。
         await historyWrite?.value
         do {
-            var result = try await history.disk(since: day, until: now + 60, step: HistoryRange.month.step).total
+            var result = try await history.disk(since: day, until: now + 60, step: HistoryRange.month.step, table: table).total
             for batch in pendingHistory {
-                for bucket in batch.disk where bucket.date >= day && bucket.date <= now { result.add(bucket) }
+                for bucket in table == .disk ? batch.disk : batch.network where bucket.date >= day && bucket.date <= now { result.add(bucket) }
             }
-            if let bucket = disk.pending, bucket.date >= day && bucket.date <= now { result.add(bucket) }
+            if let bucket = table == .disk ? disk.pending : traffic.pending, bucket.date >= day && bucket.date <= now { result.add(bucket) }
             return result
         } catch {
             if !Task.isCancelled { onSaveFailure?(error) }
@@ -544,6 +580,9 @@ final class Monitor: ObservableObject {
                 let vacuumError = try await history.clear()
                 previous = nil
                 disk = DiskActivity()
+                traffic = DiskActivity()
+                pendingSites = []
+                restoredTrafficDay = nil
                 ssd = SSDActivity()
                 ssdConflicts = nil
                 pendingSSDConflicts.removeAll()
@@ -563,8 +602,17 @@ final class Monitor: ObservableObject {
         try await history.ssd(device, since: end - range.seconds, until: end, step: range.step)
     }
 
-    func diskReport(since: Date, until: Date, step: Int) async -> DiskReport {
-        do { return try await history.disk(since: since, until: until, step: step) } catch {
+    /// 某个应用在这段时间里访问的站点。按小时存，起点取整点。
+    func siteUsage(app: String, since: Date, until: Date) async -> [SiteUsage] {
+        let start = Date(timeIntervalSince1970: floor(since.timeIntervalSince1970 / 3600) * 3600)
+        let report = await diskReport(since: start, until: until, step: max(1, Int(until.timeIntervalSince(start) / 60) + 1), table: .site)
+        // 本分钟还没写盘的也算上。
+        let rows = pendingSites.filter { $0.date >= start && $0.date <= until }.reduce(report.total.bytes) { $0.merging($1.bytes, uniquingKeysWith: +) }
+        return SiteUsage.ranked(rows, app: app)
+    }
+
+    func diskReport(since: Date, until: Date, step: Int, table: ActivityTable = .disk) async -> DiskReport {
+        do { return try await history.disk(since: since, until: until, step: step, table: table) } catch {
             if !Task.isCancelled { onSaveFailure?(error) }
             return DiskReport(total: DiskBucket(date: since), end: until)
         }

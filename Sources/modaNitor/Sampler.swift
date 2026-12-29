@@ -183,7 +183,7 @@ enum Sampler {
             taskInfoUsage: taskInfoUsage,
             estimatedUsage: estimatedUsage,
             executablePath: { executablePath($0, started: $1, name: $2) },
-            responsible: { responsiblePID?($0) ?? $0 },
+            responsible: responsible,
             uptimeNanos: { DispatchTime.now().uptimeNanoseconds },
             hostTicks: hostTicks,
             pressure: MemoryPressure(rawValue: sysctlValue("kern.memorystatus_vm_pressure_level") ?? 1) ?? .normal,
@@ -389,6 +389,12 @@ enum Sampler {
 
     static func executablePath(_ pid: pid_t, started: UInt64, name: String) -> String? {
         pathCache.path(for: pid, started: started, name: name, resolve: executablePath)
+    }
+
+    /// 真正打开它的进程，查不到时是它自己。
+    static func responsible(_ pid: pid_t) -> pid_t {
+        guard let owner = responsiblePID?(pid), owner > 0 else { return pid }
+        return owner
     }
 
     static func executablePath(_ pid: pid_t) -> String? {

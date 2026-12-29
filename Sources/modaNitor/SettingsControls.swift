@@ -15,6 +15,7 @@ struct SortHeader: View {
     let title: String
     let ascending: Bool?
     let width: CGFloat?
+    var alignment = Alignment.leading
     let action: () -> Void
 
     var body: some View {
@@ -27,7 +28,7 @@ struct SortHeader: View {
             .font(ModaTypography.caption)
             .foregroundStyle(ascending == nil ? ModaTheme.quiet : ModaTheme.accentText)
             .lineLimit(1)
-            .frame(maxWidth: width ?? .infinity, alignment: .leading)
+            .frame(maxWidth: width ?? .infinity, alignment: alignment)
             .frame(height: 32)
             .contentShape(Rectangle())
         }
@@ -39,13 +40,14 @@ struct SortHeader: View {
 
 struct SearchField: View {
     @Binding var text: String
+    var prompt = tr("搜索应用或进程", "Search apps or processes")
     @FocusState private var focused: Bool
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: ModaRadius.control, style: .continuous)
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").font(.system(size: 11.5, weight: .medium)).foregroundStyle(ModaTheme.textTertiary).accessibilityHidden(true)
-            TextField(tr("搜索应用或进程", "Search apps or processes"), text: $text)
+            TextField(prompt, text: $text)
                 .textFieldStyle(.plain)
                 .font(ModaTypography.caption)
                 .focused($focused)
@@ -110,16 +112,17 @@ struct DisclosureChevron: View {
 
 struct AppIcon: View {
     let id: String
+    var size: CGFloat = 18
     @ObservedObject private var icons = AppIconCache.shared
 
     var body: some View {
         Group {
             // 已经删除的应用取不到图标，用通用符号代替。body 只读内存缓存。
             if id.hasSuffix(".app"), let image = icons.cachedImage(for: id) {
-                Image(nsImage: image).resizable().frame(width: 18, height: 18)
+                Image(nsImage: image).resizable().frame(width: size, height: size)
             } else {
                 Image(systemName: id.hasSuffix(".app") ? "app.dashed" : Usage.isSystemPath(id) ? "gearshape" : "terminal")
-                    .font(.system(size: 12)).foregroundStyle(ModaTheme.quiet).frame(width: 18, height: 18)
+                    .font(.system(size: size * 2 / 3)).foregroundStyle(ModaTheme.quiet).frame(width: size, height: size)
             }
         }
         .task(id: id) {

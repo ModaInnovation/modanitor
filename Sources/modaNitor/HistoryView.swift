@@ -169,7 +169,7 @@ struct HistoryPage: View {
                 }
                 Button(tr("取消"), role: .cancel) {}
             } message: {
-                Text(tr("占用、磁盘活动和供电历史都会清空，无法恢复。", "This permanently clears usage, disk activity and power history."))
+                Text(tr("占用、磁盘活动、网络流量和供电历史都会清空，无法恢复。", "This permanently clears usage, disk activity, network traffic and power history."))
             }
         }
     }

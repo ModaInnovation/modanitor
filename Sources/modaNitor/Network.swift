@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import SystemConfiguration
 
 struct IPAddress: Hashable, Sendable {
@@ -115,6 +116,11 @@ struct Endpoint: Hashable, Sendable {
     let address: IPAddress?
     let port: Int?
 
+    init(address: IPAddress?, port: Int?) {
+        self.address = address
+        self.port = port
+    }
+
     /// nettop 的 IPv4 用冒号隔开端口，IPv6 用最后一个点。
     init(_ text: Substring, v6: Bool) {
         guard let split = text.lastIndex(of: v6 ? "." : ":") else {
@@ -135,8 +141,8 @@ struct NetworkConnection: Hashable, Sendable {
     let remote: Endpoint
     let link: String
     let state: String
-    let received: UInt64
-    let sent: UInt64
+    var received: UInt64
+    var sent: UInt64
 
     var isListening: Bool { state == "Listen" }
 }
@@ -152,6 +158,10 @@ struct NetworkTopology: Equatable, Sendable {
     var dns: [IPAddress] = []
     var proxies: [SystemProxy] = []
     var connections: [NetworkConnection] = []
+    /// 本机代理给出的真实目标，按来源端口对应到应用的连接。
+    var sites: [String: ProxySite] = [:]
+
+    func site(of connection: NetworkConnection) -> ProxySite? { sites.isEmpty ? nil : sites[connection.source] }
 
     /// 系统实际使用的出口，限定网卡的默认路由只作备用。
     var defaultRoute: NetworkRoute? {
@@ -188,16 +198,16 @@ struct NetworkTopology: Equatable, Sendable {
 
 enum NetworkReader {
     // 不取 interface 列：nettop 查网卡名要多花约十倍处理器时间，改由本机地址推出。
-    static let nettopArguments = ["-L", "1", "-x", "-n", "-J", "state,bytes_in,bytes_out"]
+    static let nettopArguments = ["-L", "0", "-s", "\(Int(NettopStream.interval))", "-x", "-n", "-J", "state,bytes_in,bytes_out"]
 
     /// 列名对不上说明系统改了格式，宁可报读不到，也不显示错位的数据。
-    static func parseConnections(_ output: String, links: [NetworkLink] = []) -> [NetworkConnection]? {
+    static func parse(_ output: String, links: [NetworkLink] = []) -> NetworkReading? {
         var lines = output.split(whereSeparator: \.isNewline)
         guard let header = lines.first, header.hasSuffix(",state,bytes_in,bytes_out,") else { return nil }
         lines.removeFirst()
         let owners = Dictionary(links.flatMap { link in link.networks.map { ($0.address, link.name) } }, uniquingKeysWith: { first, _ in first })
         var owner: (pid: pid_t, name: String)?
-        var result: [NetworkConnection] = []
+        var result = NetworkReading(), known: [NetworkConnection.Key: Int] = [:]
         for line in lines {
             // 进程名里可能有逗号，所以从右往左取固定的三列。
             let fields = line.split(separator: ",", omittingEmptySubsequences: false).dropLast()
@@ -208,6 +218,9 @@ enum NetworkReader {
                 owner = title.lastIndex(of: ".").flatMap { dot in
                     pid_t(title[title.index(after: dot)...]).map { ($0, String(title[..<dot])) }
                 }
+                if let owner {
+                    result.processes[owner.pid] = NetworkReading.Counter(name: owner.name, received: UInt64(columns[1]) ?? 0, sent: UInt64(columns[2]) ?? 0)
+                }
                 continue
             }
             guard let owner else { continue }
@@ -215,23 +228,52 @@ enum NetworkReader {
             let near = title[title.index(after: space)..<arrow.lowerBound], local = Endpoint(near, v6: v6)
             // 链路本地地址自带网卡名，如 fe80::1%utun4.1025。
             let zone = near.firstIndex(of: "%").map { String(near[near.index(after: $0)...].prefix { $0 != "." }) }
-            result.append(NetworkConnection(
+            let item = NetworkConnection(
                 pid: owner.pid, process: owner.name, transport: String(transport.dropLast()),
                 local: local,
                 remote: Endpoint(title[arrow.upperBound...], v6: v6),
                 link: zone ?? local.address.flatMap { owners[$0] } ?? "", state: String(columns[0]),
-                received: UInt64(columns[1]) ?? 0, sent: UInt64(columns[2]) ?? 0))
+                received: UInt64(columns[1]) ?? 0, sent: UInt64(columns[2]) ?? 0)
+            // 同一进程可有多条地址完全相同的 UDP 记录。不合并的话，两次读数会配错对，凭空多出流量。
+            if let index = known[item.key] {
+                result.connections[index].received += item.received
+                result.connections[index].sent += item.sent
+            } else {
+                known[item.key] = result.connections.count
+                result.connections.append(item)
+            }
         }
         return result
     }
 
-    static func links() -> [NetworkLink] {
+    private static let knownTitles = OSAllocatedUnfairLock<(names: [String], titles: [String: (title: String, isWiFi: Bool)])>(initialState: ([], [:]))
+
+    /// 网卡名称查询较慢，网卡没有增减就沿用。
+    private static func titles() -> [String: (title: String, isWiFi: Bool)] {
+        var names: [String] = []
+        if let list = if_nameindex() {
+            var item = list
+            while let name = item.pointee.if_name { names.append(String(cString: name)); item += 1 }
+            if_freenameindex(list)
+        }
+        if let known = knownTitles.withLock({ $0.names == names && !names.isEmpty ? $0.titles : nil }) { return known }
+        let found = readTitles()
+        knownTitles.withLock { $0 = (names, found) }
+        return found
+    }
+
+    private static func readTitles() -> [String: (title: String, isWiFi: Bool)] {
         var titles: [String: (title: String, isWiFi: Bool)] = [:]
         for item in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
             guard let name = SCNetworkInterfaceGetBSDName(item) as String? else { continue }
             titles[name] = (SCNetworkInterfaceGetLocalizedDisplayName(item) as String? ?? name,
                             SCNetworkInterfaceGetInterfaceType(item) == kSCNetworkInterfaceTypeIEEE80211)
         }
+        return titles
+    }
+
+    static func links() -> [NetworkLink] {
+        let titles = titles()
         var head: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&head) == 0 else { return [] }
         defer { freeifaddrs(head) }
@@ -344,6 +386,11 @@ enum NetworkReader {
 
     private static func bytes(_ address: UnsafeMutablePointer<sockaddr>) -> [UInt8] {
         Array(UnsafeRawBufferPointer(start: address, count: Int(address.pointee.sa_len)))
+    }
+
+    /// 端口在两种地址里都紧跟在地址族后面。
+    static func endpoint(_ raw: [UInt8]) -> Endpoint {
+        Endpoint(address: address(raw), port: raw.count >= 4 ? Int(raw[2]) << 8 | Int(raw[3]) : nil)
     }
 
     private static func address(_ raw: [UInt8]) -> IPAddress? {

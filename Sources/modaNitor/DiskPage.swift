@@ -307,15 +307,17 @@ struct DiskChart: View {
     let series: [DiskPoint]
     let total: DiskBytes
     let title: String
+    let network: Bool
     @ViewState private var cursor: Date?
 
     // 提前按所选应用或进程合计，移动指针时只需查找最近的点。
-    init(report: DiskReport, range: HistoryRange, app: DiskApp?, process: DiskProcess?) {
+    init(report: DiskReport, range: HistoryRange, app: DiskApp?, process: DiskProcess?, network: Bool = false) {
         self.range = range
+        self.network = network
         end = report.end
         seconds = report.total.seconds
         total = report.total.sum(app: app?.id, process: process)
-        title = process?.label ?? app?.name ?? tr("全部应用", "All apps")
+        title = (network ? process?.name : process?.label) ?? app?.name ?? tr("全部应用", "All apps")
         var result: [DiskPoint] = []
         var missing = false
         for bucket in report.buckets {
@@ -346,15 +348,22 @@ struct DiskChart: View {
                     let read = Format.disk(value.read, rate: hover != nil)
                     let written = Format.disk(value.written, rate: hover != nil)
                     let today = range == .live && hover == nil
-                    LegendItem(title: today ? tr("今日读取 \(read)", "Read today \(read)") : tr("读取 \(read)", "Read \(read)"),
-                               color: ModaTheme.success, line: true)
-                    LegendItem(title: today ? tr("今日写入 \(written)", "Written today \(written)") : tr("写入 \(written)", "Written \(written)"),
-                               color: ModaTheme.accent, line: true)
+                    if network {
+                        LegendItem(title: today ? tr("今日下载 \(read)", "Down today \(read)") : tr("下载 \(read)", "Down \(read)"),
+                                   color: NetworkTint.down, line: true)
+                        LegendItem(title: today ? tr("今日上传 \(written)", "Up today \(written)") : tr("上传 \(written)", "Up \(written)"),
+                                   color: NetworkTint.up, line: true)
+                    } else {
+                        LegendItem(title: today ? tr("今日读取 \(read)", "Read today \(read)") : tr("读取 \(read)", "Read \(read)"),
+                                   color: ModaTheme.success, line: true)
+                        LegendItem(title: today ? tr("今日写入 \(written)", "Written today \(written)") : tr("写入 \(written)", "Written \(written)"),
+                                   color: ModaTheme.accent, line: true)
+                    }
                 }
                 Chart {
                     ForEach(series) { point in
-                        line(point, point.rate.read, "read", ModaTheme.success)
-                        line(point, point.rate.written, "written", ModaTheme.accent)
+                        line(point, point.rate.read, "read", network ? NetworkTint.down : ModaTheme.success)
+                        line(point, point.rate.written, "written", network ? NetworkTint.up : ModaTheme.accent)
                     }
                     if let hover {
                         RuleMark(x: .value("", hover.date)).foregroundStyle(ModaTheme.quiet.opacity(0.5))
@@ -363,7 +372,8 @@ struct DiskChart: View {
                 .chartYScale(domain: 0...max(1, (series.map { max($0.rate.read, $0.rate.written) }.max() ?? 0) * 1.1))
                 .historyAxes(range, end: end, unit: { Format.disk($0, rate: true) }) { cursor = $0 }
                 .frame(height: 100)
-                .accessibilityLabel(tr("\(title)读写速率", "Read and write rates for \(title)"))
+                .accessibilityLabel(network ? tr("\(title)收发速率", "Download and upload rates for \(title)")
+                                    : tr("\(title)读写速率", "Read and write rates for \(title)"))
                 Text(coverage).foregroundStyle(ModaTheme.quiet)
             }
             .font(ModaTypography.caption.monospacedDigit())

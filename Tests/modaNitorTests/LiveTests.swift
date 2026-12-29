@@ -265,15 +265,26 @@ final class LiveTests: XCTestCase {
             print(app.name, Format.memory(app.memory), Format.cores(app.cores), app.count, Usage.chain(for: app, in: snapshot.processesByPID), app.isSystem ? "system" : "", Quitter.target(for: app) == nil ? "" : "quittable")
         }
         print(monitor.report as Any)
-        let controller = AppController(monitor: monitor)
+        // 截图只查询常见公共站点，不把本机访问的其他域名发出去。
+        let common = ["google.com", "googleapis.com", "github.com", "apple.com", "openai.com", "chatgpt.com", "anthropic.com", "cloudflare.com", "telegram.org", "microsoft.com", "gstatic.com"]
+        let locator = SiteLocator { host in common.contains(NetworkSite.mainDomain(host)) ? await SiteLocator.query(host) : [] }
+        let controller = AppController(monitor: monitor, network: NetworkMonitor(locator: locator))
+        let locates = controller.network.locatesSites
+        controller.network.locatesSites = true
+        defer { controller.network.locatesSites = locates }
         controller.expandedApp = snapshot.apps.max { $0.vmMemory < $1.vmMemory }?.id
         controller.expandedHistory = "/Applications/Docker.app"
-        await controller.network.refresh()
-        try await Task.sleep(for: .seconds(2))
-        await controller.network.refresh()
-        if ProcessInfo.processInfo.environment["MODANITOR_PROBE"] != nil {
-            await controller.network.probeOutside()
+        // 页面在下面离屏渲染，不会自己触发 watch，这里代替它保持打开。
+        let watching = Task { await controller.network.watch() }
+        controller.network.start()
+        defer {
+            watching.cancel()
+            controller.network.stop()
         }
+        try await Task.sleep(for: .seconds(18))
+        // 各应用相加可以因代理重复计算而超过整机，但不该差出一个数量级。
+        let used = monitor.traffic.today.bytes, whole = used[TrafficMeter.machine] ?? DiskBytes()
+        print("网络 整机", whole, "应用", used.filter { $0.key != TrafficMeter.machine }.values.reduce(DiskBytes(), +), "已识别站点", controller.network.topology.sites.count)
         let actions = AppActions(openPage: { _ in }, openTarget: { _ in }, quit: { _ in })
         for (language, dark) in [(ModaLanguage.chinese, false), (.english, true)] {
             ModaLocale.shared.preference = language
@@ -283,9 +294,27 @@ final class LiveTests: XCTestCase {
                 try await render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 640), dark, "\(directory)/\(page.rawValue)-\(suffix).png")
             }
             controller.page = .network
-            try await render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 760), dark, "\(directory)/network-full-\(suffix).png")
-            for id in [NetworkMap.host, NetworkMap.proxy, NetworkMap.carrier] {
-                guard let node = controller.network.map?.nodes.first(where: { $0.id == id }) else { continue }
+            for tab in NetworkTab.allCases {
+                controller.networkTab = tab
+                try await render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 760), dark, "\(directory)/network-\(tab)-\(suffix).png")
+            }
+            // 未开启查询时的提示。
+            controller.network.locatesSites = false
+            try await render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 760), dark, "\(directory)/network-prompt-\(suffix).png")
+            controller.network.locatesSites = true
+            if let app = TrafficView.ranked(DiskReport(total: monitor.traffic.today, end: Date()), measured: nil, names: [:], query: "", sort: nil).first(where: { $0.id.hasSuffix(".app") }) {
+                let sites = AppSites(monitor: monitor, clock: monitor.historyClock, app: app.id, range: .live).padding(14).frame(width: 520).background(ModaTheme.card)
+                try await render(sites, CGSize(width: 520, height: 280), dark, "\(directory)/network-app-sites-\(suffix).png")
+            }
+            if ProcessInfo.processInfo.environment["MODANITOR_PROBE"] != nil {
+                await controller.network.probeOutside()
+                try await render(SettingsView(controller: controller, monitor: monitor), CGSize(width: 760, height: 760), dark, "\(directory)/network-path-\(suffix).png")
+                controller.network.hideOutside()
+            }
+            controller.networkTab = .traffic
+            let sites = controller.network.map?.sites(owners: controller.network.owners, limit: 10, codes: controller.network.codes, rate: controller.network.rate)
+            for id in [NetworkMap.host, NetworkMap.proxy, NetworkMap.carrier, "site"] {
+                guard let node = id == "site" ? sites?.proxied.first?.node : controller.network.map?.nodes.first(where: { $0.id == id }) else { continue }
                 let detail = NetworkNodeDetail(node: node, monitor: monitor, network: controller.network).padding(14).frame(width: 440).background(ModaTheme.canvas)
                 try await render(detail, nil, dark, "\(directory)/network-\(id)-\(suffix).png")
             }
