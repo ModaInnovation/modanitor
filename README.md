@@ -100,7 +100,8 @@ Traditional Mac system monitors show CPU, memory, and battery charts well, but l
 | **Sleep blocker diagnostics** | Built-in (with `coreaudiod` owner attribution & 1 h alerts) | Not a dedicated sleep-assertion view | Not a dedicated sleep-assertion view |
 | **Charger shortfall & power history** | Live drain warning + aligned 7-day battery & wattage charts | Battery, power, adapter wattage & historical graphs | Battery & wattage telemetry |
 | **App-grouped usage & Dev/AI attribution** | Groups child processes by launching app; lazy Dev/AI child inspection (ports, CWD, safe Stop) | Per-process CPU/memory top lists | Per-process CPU/memory top lists |
-| **Network, GPU, fan RPM & per-sensor temps** | Not included (focuses on slowdowns, disk activity & SSD health, sleep, and power) | Full suite (network, GPU, fans, temperatures, weather, clocks) | Broad modules (GPU, network, sensors, Bluetooth) |
+| **Network** | Live route map: which apps go direct or through a proxy, the interface, gateway, private and carrier hops, plus VM, container and VPN networks | Bandwidth graphs | Bandwidth module |
+| **GPU, fan RPM & per-sensor temps** | Not included (focuses on slowdowns, network routes, disk activity & SSD health, sleep, and power) | Full suite (network, GPU, fans, temperatures, weather, clocks) | Broad modules (GPU, network, sensors, Bluetooth) |
 | **Permissions & privacy** | Zero permissions for routine monitoring (admin approval for optional 30 s file tracing only); 100% local, no telemetry | Optional helper for fan control & elevated metrics | Runs locally; optional helper/permissions vary by module |
 | **Platform** | macOS 15+ (Apple Silicon), native Swift/SwiftUI | macOS (Apple Silicon & Intel) | macOS (Apple Silicon & Intel) |
 
@@ -108,7 +109,7 @@ Traditional Mac system monitors show CPU, memory, and battery charts well, but l
 
 To stay focused on actionable diagnostics with minimal overhead, `modaNitor` intentionally omits:
 
-- **Network throughput & bandwidth monitors**: No live upload/download speed gauges or per-app network traffic charts.
+- **Network history & bandwidth charts**: **Network map** shows current routes and rates only while it is open. It keeps no traffic history and adds no menu bar speed readout.
 - **Fan RPM, fan control & per-sensor temperatures**: Reports macOS system thermal state (Nominal, Fair, Serious, Critical) rather than individual die/chassis sensor temperatures or fan speed controls.
 - **GPU utilization & menu bar widgets**: No GPU load/VRAM gauges, Bluetooth battery meters, weather, or world clocks.
 - **Physical NAND flash write measurement**: Whole-drive write trends come from IOKit storage driver counters, **Apps & PIDs** aggregates per-process logical writes, and NVMe SMART reports host write units—none of these measure internal NAND flash writes or SSD write amplification.
@@ -147,7 +148,8 @@ Prefer one place to install and update all Moda utilities? Download [Moda Hub](h
   - `slowdowns.json` retains up to 200 slowdown events for **30 days**.
 - **Privacy-preserving local identifiers**: Muted apps for sustained write alerts store a local SHA-256 digest and display name rather than full user paths. SSD history stores a local digest of capacity and the whole-drive UUID (falling back to model and serial number on direct connections), observed time, and bytes written; missing or conflicting identities limit history to the current connection and app session, and conflicting keys expire with history.
 - **No accounts, no telemetry**: `modaNitor` collects no analytics and disables Sparkle system profiling (`SUEnableSystemProfiling = false`).
-- **Optional update checks**: The only network activity is checking for signed Sparkle updates, which you can disable in **Updates**.
+- **Network map**: Reads connection addresses, ports and byte counts, never contents, and saves none of it. **Trace internet path** runs only when clicked: it traces hops to your public DNS server (or 1.1.1.1) and asks Cloudflare for your public IP.
+- **Optional update checks**: Apart from **Trace internet path**, the only network activity is checking for signed Sparkle updates, which you can disable in **Updates**.
 
 ## Build from Source
 
